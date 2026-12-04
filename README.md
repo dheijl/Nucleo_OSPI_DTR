@@ -1,0 +1,219 @@
+# Nucleo_OSPI_DTR
+
+NUCLEO-H723ZG (STM32H723ZG) as an **OCTOSPI controller in DTR mode** (data
+on both CLK edges) for the Alchitry Au, with optional DQS. This is the DTR
+follow-up to [Nucleo_OSPI](../Nucleo_OSPI), which runs octal SDR reliably at
+110 MHz (110 MB/s). The FPGA side is `nucleo_ospi_dtr` in AlchitryAuTests
+(wiring, design and timing in its README).
+
+The pins are the same as Nucleo_OSPI's, plus DQS on PB2. The pin sections
+below are copied from there.
+
+PlatformIO, `env:nucleo_h723zg`, STM32duino Arduino with direct `HAL_OSPI_*`
+calls, `upload_protocol = stlink`. `Serial` is USART3, the ST-LINK virtual COM
+port, at 115200 baud.
+
+## Pin choice
+
+The H723 has two OCTOSPI peripherals behind an I/O manager (OCTOSPIM) with
+two pin ports, P1 and P2. Either peripheral can drive either port. This
+project uses **OCTOSPI1 on port 1**. All 10 signals are free with the
+**default solder bridges**, and most of them are on Zio connector **CN10**,
+where ST labels the QSPI group D26-D31. IO4-IO7 (PE7-PE10) are on the same
+connector.
+
+Sources: datasheet DS13313 (pin table and Table 8, alternate functions),
+UM2407 (Nucleo-144 MB1364 user manual: Tables 13, 14 and 18-22). The AF numbers
+also match the STM32duino core's `PeripheralPins.c` for this variant. Both PDFs
+are in `AlchitryAuTests/nucleo_spi`.
+
+| Signal | MCU pin | AF  | Header pin              | Zio name        | Notes                                     |
+| ------ | ------- | --- | ----------------------- | --------------- | ----------------------------------------- |
+| NCS    | PG6     | 10  | CN10-13                 | D26 (QSPI_CS)   | SB59 ON (default)                         |
+| CLK    | PF10    | 9   | CN9-11 (or CN12-42)     | A5              | SB60 ON (default); GND next to it, CN9-12 |
+| IO0    | PD11    | 9   | CN10-23                 | D30             |                                           |
+| IO1    | PD12    | 9   | CN10-21                 | D29             |                                           |
+| IO2    | PF7     | 10  | CN9-26 (or CN11-11)     | D62             | was PE2, see [IO2](#io2-pf7-not-pe2)      |
+| IO3    | PD13    | 9   | CN10-19                 | D28             |                                           |
+| IO4    | PE7     | 10  | CN10-20                 | D41             |                                           |
+| IO5    | PE8     | 10  | CN10-18                 | D42             |                                           |
+| IO6    | PE9     | 10  | CN10-4                  | D6              | SB28 ON (default)                         |
+| IO7    | PE10    | 10  | CN10-24                 | D40             |                                           |
+| DRQ    | PE14    | -   | CN10-8                  | D4              | GPIO input, pull-down                     |
+| DQS    | PB2     | 10  | CN10-15                 | D27 (QSPI_CLK)  | pull-down; only used with `q1`            |
+| GND    |         |     | CN10-5, 17, 22, 27      |                 | also CN9-12 next to CLK                   |
+
+- In 1-line mode IO0 is the controller's output (like MOSI) and IO1 its input
+  (like MISO). Quad mode uses IO0-IO3.
+- All of these pins are `_h` I/Os (high-speed capable). The firmware sets them
+  to very high speed and turns on the I/O compensation cell, the conditions
+  the datasheet's OCTOSPI timings assume.
+- Two things to watch while wiring: IO2 goes to CN9-26 (PF7) on the Nucleo.
+  Use several ground wires, including CN9-12, which sits next to CLK.
+
+### Why CLK is on PF10 and not PB2
+
+PB2 (CN10-15, "QSPI_CLK") is the obvious CLK pin, but on port 1 it's also the
+only **DQS** pin that's free without soldering:
+
+| P1_DQS pin | Conflict                                               |
+| ---------- | ------------------------------------------------------ |
+| PB2 (AF10) | none, if CLK goes elsewhere                            |
+| PA1 (AF12) | Ethernet RMII REF_CLK, driven by the PHY: open SB57    |
+| PC5 (AF10) | Ethernet RMII RXD1, driven by the PHY: open SB29       |
+
+DQS is part of the bring-up plan (step 4: DQS, then DTR). Putting CLK on PF10
+now keeps PB2 free for DQS, so nothing needs rewiring later. The other CLK
+pin, PA3, is AF12 and sits on CN9-1 (A0).
+
+### IO2: PF7, not PE2
+
+IO2 started on PE2 (CN9-14). On hardware (2026-12-04, all jumpers 10 cm)
+every line passed up to 95 MHz on 8 lines, and at 100 MHz every READ error
+was IO2 alone reading the previous bit (0x30 read as 0x34, 0x25 as 0x21...),
+while the other seven lines and all writes were fine. PE2 is the only data
+pin that also runs to a second Zio pin (below), which adds track and
+capacitance to the line. So IO2 moved to **PF7** (AF10, CN9-26, also on morpho
+CN11-11). If IO2 is still the late line on PF7, the cause is on the Au side
+(its IO2 pin T7 is paired with NCS).
+
+The original PE2 notes:
+
+PE2 is wired to two Zio pins, CN9-14 (D56, SAI_A_MCLK) and CN10-25 (D31,
+QSPI_BK1_IO2). By default SB67 is ON, and UM2407 Table 14 says that in that
+case "QSPI_BK1_IO2 cannot be used (D31 of CN10)". So take PE2 from **CN9-14**,
+or from morpho **CN11-46**, which is always connected. Alternatively, check
+CN10-25 to CN11-46 for continuity. **PF7** (AF10, CN9-26 / CN11-11) is an
+IO2 alternative without that question.
+
+### DRQ
+
+Any GPIO would do. PE14 keeps DRQ on CN10. Avoid PE13 (D3): EXTI line 13 is
+shared with the user button on PC13, in case DRQ becomes an interrupt.
+
+### Pins to avoid
+
+| Pin(s)                       | Port 1 function     | Why not                                                         |
+| ---------------------------- | ------------------- | --------------------------------------------------------------- |
+| PA7, PB13, PC1, PC5, PA1, PA2 | IO2, IO2, IO4, DQS, IO3/DQS, IO0 | Ethernet PHY (RMII) by default (UM2407 Table 13)  |
+| PB0                          | IO1                 | user LED LD1                                                    |
+| PB6                          | NCS                 | LPUART1 / VCP option                                            |
+| PC2, PC3                     | IO2/IO5, IO0/IO6    | on the LQFP144 only the analog PC2_C/PC3_C exist (+4 ns, 47 MHz DTR) |
+| PA3                          | IO2, CLK            | AF6/AF12; fine, but CN9-1 (A0)                                  |
+
+### Port 2
+
+A complete octal set exists on port 2 as well: IO0-IO3 PF0-PF3, CLK PF4, NCLK
+PF5, IO4 PF15, IO5 PG1, IO6 PG10, IO7 PG11, NCS PG12, DQS PF12/PG7/PG15. But
+its only IO7 pin, PG11, is Ethernet RMII TX_EN (SB27 ON by default), and PG7
+is the USB overcurrent input (SB76). Port 1 avoids both.
+
+## OCTOSPI speed (DS13313, Tables 76-78)
+
+At 2.7-3.6 V, 20 pF load:
+
+| Mode                    | Max CLK | Notes                                    |
+| ----------------------- | ------- | ---------------------------------------- |
+| SDR                     | 140 MHz | input setup 3.0 ns, hold 1.5 ns          |
+| DTR without DQS         | 110 MHz | DHQC needed; same setup/hold as SDR      |
+| DTR with DQS            | 100 MHz | DHQC needed; data 0 ns setup, 1 ns hold to DQS, DQS-to-data skew at most +-1 ns |
+
+(87 MHz for DTR without DQS is the 1.71-3.6 V figure.) With DHQC the outputs
+change a quarter period after each edge: valid at most T/4 + 1.25 ns, held at
+least T/4.
+
+## Firmware
+
+`src/main.cpp`: wait for DRQ, then read 196 bytes from the Au and write the
+"quick brown fox" text to it. Print `TX: <hex>` / `RX: <hex>` lines and the
+elapsed time. Yellow LED = waiting for DRQ, green toggles per transaction,
+red = OCTOSPI error.
+
+**CLK:** OCTOSPI1's kernel clock is PLL2R at 2 x CLK (HSE 8 MHz / M 4 = 2 MHz
+reference, VCO at 400 MHz or more), and the OCTOSPI prescaler divides it by 2.
+That gives any whole MHz with a 50% duty cycle, as in Nucleo_OSPI. The
+prescaler of 2 also matters for DHQC, which must not be used with prescaler 1
+(register value 0). CLK starts at 10 MHz. The cap is 140 MHz (the SDR limit),
+above the DTR rating, for experiments.
+
+**Fixed settings:** DTR data (`DDTR`), SDR instruction, DHQC on, sample shift
+off (RM0468: `SSHIFT` must be 0 with DTR data), Micron memory type (bytes in
+order; Macronix mode swaps byte pairs in octal DTR).
+
+**Serial commands** (end with a newline):
+
+| Command  | Action                                                   |
+| -------- | -------------------------------------------------------- |
+| `f<MHz>` | set CLK, e.g. `f50` (2..140)                             |
+| `l<n>`   | data bus width: `l1`, `l4` or `l8`                       |
+| `d<n>`   | dummy cycles before read data, 0..31 (the Au needs 8)    |
+| `q<n>`   | DQS for reads: `q0` off (default), `q1` on               |
+| `y<n>`   | delay block: `y0` bypassed, `y1`..`y128` unit delay n-1; see below |
+| `k<n>`   | delay block tap 1..12 (default 1)                        |
+| `t`      | one transaction now, without DRQ (scope checks)          |
+| `?`      | print CLK and bus settings                               |
+
+There is no `s<n>` any more: DTR needs the sample shift off.
+
+### Transaction format
+
+Settled with the FPGA design (`AlchitryAuTests/nucleo_ospi_dtr`). No address
+phase, CLK low while NCS is high (clock mode 0). The instruction is 8 SDR
+cycles on IO0, and the opcode tells the Au how many lines the data uses. The
+data phase is DTR. The opcodes are made up (only 0x0D is a flash DTR read),
+and differ from Nucleo_OSPI's SDR ones, so that a firmware/FPGA mismatch
+gives no answer rather than garbage:
+
+| Transaction | `l1`   | `l4`   | `l8`   | Dummy cycles | Data                              |
+| ----------- | ------ | ------ | ------ | ------------ | --------------------------------- |
+| read        | `0x0D` | `0x6D` | `0x8D` | 8            | 196 bytes, Au -> Nucleo           |
+| write       | `0x0E` | `0x3E` | `0x8E` | 0            | 196 bytes + 1 (2 on `l8`) padding |
+
+- Per CLK cycle: 8 lines carry 2 bytes, 4 lines 1 byte (high nibble on the
+  rising edge), 1 line 2 bits. 1-line data: write on IO0, read on IO1.
+- **Write padding:** the Au stores each data cycle at the falling edge after
+  it, so it needs one more CLK cycle after the last data. The firmware sends
+  1 extra 0xFF byte (2 on 8 lines, keeping the length even); the Au never
+  stores it.
+- **Even lengths:** octal DTR without DQS needs an even data length (RM0468).
+  196 and 198 are.
+- The Au has 8 dummy cycles built in; RM0468 recommends at least 6 with DQS.
+
+### Reads: delay block and DQS
+
+In DTR the OCTOSPI samples read data half a cycle after the edge the Au sends
+it on. The Au's clock-to-out time (CLK pin to data pin, 2.3-7.3 ns from fast
+to slow corner) plus the wires there and back is about that long already
+around 50 MHz, so above that the sampling has to move later:
+
+- **`q0` (no DQS):** the delay block delays the OCTOSPI's own sampling clock.
+  `y<n>` sets the unit delay (n-1, uncalibrated), `k<n>` the tap; the delay
+  is roughly k x the delay of `y<n>` at tap 1. In Nucleo_OSPI, `y128` at tap
+  1 was about 5 ns. The Au's timing script prints the delay window per CLK
+  rate; it is tuned on the board.
+- **`q1` (DQS):** the Au drives DQS (PB2) with the read data: low the cycle
+  before, then high with the first transfer of each cycle and low with the
+  second. The OCTOSPI samples on DQS, delayed by the delay block (RM0468
+  suggests about a quarter period for DTR). The round trip no longer
+  matters, only the skew between DQS and the data lines. Wire C9 on the Au
+  to PB2 (CN10-15) for this.
+
+Calibration of the delay block isn't used (see Nucleo_OSPI: it saturated on
+the 200 MHz kernel clock). A failed transfer calls `HAL_OSPI_Abort`, so the
+next one can run.
+
+## Bring-up order
+
+1. 10 MHz, 1 line, `q0`: `serial_test.py -i f10,l1`, then `l4` and `l8`.
+   This checks the format (which edge the first transfer is on, write
+   padding, byte order) before any timing matters.
+2. `q1` at 10 MHz (DQS wired), to see that the OCTOSPI accepts the Au's
+   DQS.
+3. Raise CLK (25, 50, 75, 100 MHz) with `q0`, sweeping `y` (and `k` once one
+   tap isn't enough), as was done for SDR.
+4. The same with `q1`.
+
+## Au side
+
+`AlchitryAuTests/nucleo_ospi_dtr`. The same pins as `nucleo_ospi`, plus DQS
+on C9. The wiring table is in that README.
