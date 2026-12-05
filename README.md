@@ -252,9 +252,15 @@ These used test lines that are mostly a printable ramp. With random bytes
 | 80 MHz  | `y56..y104`    | 1-2 failures per 1000 lines at the best `y`  |
 | 70 MHz  | `y88..y104`    | 1000/1000 each; **`y96` 10000/10000** (140 MB/s) |
 
+Writes with random data (`e1`, seed 4): 70 MHz 1000 lines and 100 MHz 438
+lines without a WRITE error; 110 MHz 3 WRITE failures in 1000 lines (a 0
+read as 1 on IO4/IO5). 70 MHz `q1 k1 y96 e1`: 1000/1000 in both
+directions.
+
 Settings to use:
 
-- **Any data: `f70,l8,q1,k1,y96`** (window `y88..y104`), 140 MB/s.
+- **Any data: `f70,l8,q1,k1,y96`** (window `y88..y104`), 140 MB/s, reads
+  and writes.
 - **Friendly data only:** 110 MHz with DQS, `f110,l8,q1,k1,y52`, and
   100 MHz without DQS, `f100,l8,q0,d8,k2,y116`. Both pass 10000 ramp lines
   and fail random data: ground bounce, short pulses and skew between the
@@ -328,10 +334,12 @@ this by reading the ID or SFDP first. Root cause unknown; it may come from
 setting the delay block by hand, without its calibration.
 
 **5. Writes are the easy direction.** With DHQC the H7 shifts its outputs by
-a quarter cycle, so the data arrives centred on the clock edges. The Au's
-inputs had margin up to about 110 MHz; at 120 MHz the FPGA's input timing
-was the limit, not the H7. (Writes were only checked with the fixed fox
-text, though.)
+a quarter cycle, so the data arrives centred on the clock edges. With
+random data (Nucleo `e1`: write back what was read) writes were clean at
+70 MHz (1000 lines) and 100 MHz (438 lines, while reads failed 1 line in
+15), and failed 3 lines in 1000 at 110 MHz: a 0 read as 1 on IO4/IO5. With
+the fox text they had passed up to 110 MHz; at 120 MHz the FPGA's input
+timing was the limit, not the H7.
 
 **6. 999/1000 is not a pass for a product.** One failing line in 1000 is a
 1e-3 error rate. A product needs zero errors over billions of transfers,
