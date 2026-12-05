@@ -9,6 +9,13 @@ follow-up to [Nucleo_OSPI](../Nucleo_OSPI), which runs octal SDR reliably at
 The pins are the same as Nucleo_OSPI's, plus DQS on PB2. The pin sections
 below are copied from there.
 
+![NUCLEO-H723ZG wired to the Alchitry Au](docs/nucleo_ospi_dtr.jpg)
+
+The test setup: the NUCLEO-H723ZG (left) wired to the Alchitry Au with a
+Br breakout board on top (right), jumper wires for the signals and several
+GND wires. "What this means in practice" at the end covers what wiring
+like this does at 100+ MHz.
+
 PlatformIO, `env:nucleo_h723zg`, STM32duino Arduino with direct `HAL_OSPI_*`
 calls, `upload_protocol = stlink`. `Serial` is USART3, the ST-LINK virtual COM
 port, at 115200 baud.
@@ -183,7 +190,7 @@ gives no answer rather than garbage:
 ### Reads: delay block and DQS
 
 In DTR the OCTOSPI samples read data half a cycle after the edge the Au sends
-it on. The Au's clock-to-out time (CLK pin to data pin, 2.3-7.3 ns from fast
+it on. The Au's clock-to-out time (CLK pin to data pin, 3.2-8.3 ns from fast
 to slow corner) plus the wires there and back is about that long already
 around 50 MHz, so above that the sampling has to move later:
 
@@ -214,6 +221,49 @@ next one can run.
    tap isn't enough), as was done for SDR.
 4. The same with `q1`.
 
+## Results (2026-12-05)
+
+8 lines unless noted, `serial_test.py -i ... --length 196` (READ and WRITE
+checked). Line counts include line 0 (the default `w196` warmup read).
+Details, sweeps and the failure patterns: AlchitryAuTests
+`nucleo_ospi_dtr/README.md`, "Results so far".
+
+| CLK     | DQS  | delay          | result                                       |
+| ------- | ---- | -------------- | -------------------------------------------- |
+| 10 MHz  | `q0` | `y0`           | 1, 4 and 8 lines OK: format confirmed        |
+| 10 MHz  | `q1` | `k1 y64`       | 100/100 (DQS needs some delay; `y0` fails)   |
+| 50 MHz  | `q0` | `k1 y32..y128` | OK (`y0` 0/50, `y16` 35/50)                  |
+| 75 MHz  | `q0` | `k2 y84..y104` | 100/100 each (`k1` is too short)             |
+| 100 MHz | `q0` | `k2 y116`      | 1000/1000, but ~1 failure per 1000 lines in longer runs |
+| 100 MHz | `q1` | `k1 y48..y76`  | 99/100 each (before the warmup read), `y62` 999/1000 |
+| 110 MHz | `q1` | `k1 y60`       | 10000/10000, but fails on some data (lines 25200..25699) |
+| 110 MHz | `q1` | `k1 y52`       | **10000/10000** lines 0..9999 and 20000..29999 (220 MB/s) |
+| 120 MHz | `q1` | `k1 y52..y68`  | fails: WRITE (Au input timing) and READ      |
+
+Settings to use:
+
+- **110 MHz with DQS: `f110,l8,q1,k1,y52`.** The window over all data
+  patterns seen is `y48..y56` at `k1`. Short runs suggested `y48..y76`, but
+  IO1 pulsing low for one transfer while its neighbours switch the other
+  way (lines 25200..25699, `--start` in serial_test.py) fails from `y60`.
+- **100 MHz without DQS: `f100,l8,q0,d8,k2,y116`.** The window is one `y`
+  step wide (`k3 y80` also works); the failures are IO0 reading the old bit
+  while five other lines switch. Fine for tests, not for real data.
+- **Up to ~50 MHz without DQS** the delay setting is not critical.
+
+What the firmware needed for this:
+
+- **Warmup read:** the first read after a setup (`f l d q k y w`) has
+  different latency. A 2-byte throwaway read fixed it at 100-110 MHz but
+  not at 10 MHz with DQS; a full 196-byte one (now the default, `w<n>`)
+  works at every rate tried.
+- **Full OCTOSPI reset in `set_clk`:** after failed 100 MHz reads with the
+  delay block on, every later read returned 0x00 until the Nucleo was
+  reset. `set_clk` now aborts, switches the delay block off and RCC-resets
+  OCTOSPI1 and the I/O manager before each setup.
+- **Au side:** SLEW SLOW + DRIVE 8 on its outputs, against switching noise
+  on the jumper wires (see "What this means in practice").
+
 ## Au side
 
 `AlchitryAuTests/nucleo_ospi_dtr`. The same pins as `nucleo_ospi`, plus DQS
@@ -230,8 +280,8 @@ the round trip CLK out -> device clock-to-out (3-8 ns on the Au) -> wires
 back, while a DTR transfer at 100 MHz lasts 5 ns. The delay block has to
 make up most of that, and the window was one `y` step wide (`k2 y116`):
 temperature, supply or another board would move it. With DQS only the skew
-between strobe and data counts: about 7 steps wide at 100 MHz, and 110 MHz
-worked with margin, above the 100 MHz DS13313 gives for DQS. That is why
+between strobe and data counts: about 7 steps wide at 100 MHz, and at
+110 MHz `y48..y56` over all data patterns seen, above the 100 MHz DS13313 gives for DQS. That is why
 octal flash and HyperRAM (RWDS) have a strobe. Without one, DTR at these
 rates needs short PCB traces, a fast device and a calibrated delay.
 
@@ -258,6 +308,10 @@ termination on longer traces.
 1e-3 error rate. A product needs zero errors over billions of transfers,
 over temperature and supply. So: run well inside the window, centre the
 delay, calibrate at startup, and use CRC or read-back where data matters.
+Test with worst-case data, too: 10000 clean lines at 110 MHz `y60` missed a
+pattern (one short pulse on IO1 between opposite-switching neighbours) that
+then failed most lines in 25200..25399. It moved the window's late edge
+from `y76` to `y56`.
 
 **6. FPGA as the OSPI device.** Check the differential pair partner of NCS
 and CLK: here a data line glitched NCS through its pair partner (fixed with
