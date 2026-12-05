@@ -29,6 +29,8 @@
 //            k x (unit delay), see dlyb_init
 //   w<n>     warmup read before the first exchange after a setup: n bytes,
 //            even, 0..196 (default 196; w0 = off), see need_warmup
+//   e<n>     what to write: e0 = the fox text (default), e1 = echo the bytes
+//            just read, so random test data also exercises the write path
 //   t        do one transaction now, without waiting for DRQ (scope checks)
 //   ?        print the current settings
 //
@@ -159,6 +161,8 @@ static uint8_t rxbuf[256];
 // read costs nothing that matters, once per setup.
 static bool need_warmup = true;
 static uint32_t warmup_bytes = 196; // w<n>
+// e<n>: write back what was read instead of the fox text
+static bool echo_mode = false;
 
 static void init_pins();
 static bool set_clk(uint32_t mhz);
@@ -195,7 +199,8 @@ void loop()
   transaction();
 }
 
-// One exchange: read the Au's data, then send the fox text.
+// One exchange: read the Au's data, then send the fox text (or with e1 the
+// data just read). TX/RX are printed afterwards, so TX is what was sent.
 static void transaction()
 {
   size_t count = strlen(tqbf); // 196: even, as octal DTR without DQS needs
@@ -210,16 +215,13 @@ static void transaction()
   memset(txbuf, 0xff, sizeof(txbuf)); // also the write padding
   memcpy(txbuf, tqbf, count);
   memset(rxbuf, 0, sizeof(rxbuf));
-#ifdef DEBUG
-  Serial.print("TX: ");
-  for (size_t i = 0; i < count; i++) {
-    print_hex(txbuf[i]);
-  }
-  Serial.println();
-#endif
   auto st = micros();
   bool ok = ospi_cmd(read_op(), dummy, count, use_dqs)
-    && HAL_OSPI_Receive(&hospi, rxbuf, OSPI_TIMEOUT_MS) == HAL_OK
+    && HAL_OSPI_Receive(&hospi, rxbuf, OSPI_TIMEOUT_MS) == HAL_OK;
+  if (ok && echo_mode) {
+    memcpy(txbuf, rxbuf, count); // the padding after it stays 0xFF
+  }
+  ok = ok
     && ospi_cmd(write_op(), 0, count + write_pad(), false)
     && HAL_OSPI_Transmit(&hospi, txbuf, OSPI_TIMEOUT_MS) == HAL_OK;
   auto et = micros();
@@ -235,6 +237,11 @@ static void transaction()
   }
   digitalWrite(LED_RED, LOW);
 #ifdef DEBUG
+  Serial.print("TX: ");
+  for (size_t i = 0; i < count; i++) {
+    print_hex(txbuf[i]);
+  }
+  Serial.println();
   Serial.print("RX: ");
   for (size_t i = 0; i < count; i++) {
     print_hex(rxbuf[i]);
@@ -428,7 +435,7 @@ static void print_settings()
   if (dly_setting) {
     dly = "y" + String(dly_setting) + " k" + String(dly_tap) + " (tap " + String(dly_tap) + ", unit " + String(dly_setting - 1) + ", not calibrated)";
   }
-  Serial.println("Bus: " + String(lines) + " line(s) DTR, " + String(dummy) + " dummy cycles, DQS " + (use_dqs ? "on" : "off") + ", delay block " + dly + ", warmup " + String(warmup_bytes) + " bytes");
+  Serial.println("Bus: " + String(lines) + " line(s) DTR, " + String(dummy) + " dummy cycles, DQS " + (use_dqs ? "on" : "off") + ", delay block " + dly + ", warmup " + String(warmup_bytes) + " bytes, write " + (echo_mode ? "echo" : "fox"));
 }
 
 // check commands entered on serial port (see the top of this file);
@@ -500,6 +507,10 @@ static bool poll_commands()
       else {
         Serial.println("warmup bytes must be even, 0..196");
       }
+      break;
+    case 'e':
+      echo_mode = v != 0;
+      print_settings();
       break;
     case 't':
       go = true;

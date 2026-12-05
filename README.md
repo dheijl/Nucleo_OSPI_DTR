@@ -158,6 +158,7 @@ order; Macronix mode swaps byte pairs in octal DTR).
 | `y<n>`   | delay block: `y0` bypassed, `y1`..`y128` unit delay n-1; see below |
 | `k<n>`   | delay block tap 1..12 (default 1)                        |
 | `w<n>`   | warmup read after a setup: n bytes, even, 0..196 (default 196, `w0` off) |
+| `e<n>`   | write data: `e0` the fox text (default), `e1` the bytes just read |
 | `t`      | one transaction now, without DRQ (scope checks)          |
 | `?`      | print CLK and bus settings                               |
 
@@ -221,7 +222,7 @@ next one can run.
    tap isn't enough), as was done for SDR.
 4. The same with `q1`.
 
-## Results (2026-12-05)
+## Results (2026-12-05/06)
 
 8 lines unless noted, `serial_test.py -i ... --length 196` (READ and WRITE
 checked). Line counts include line 0 (the default `w196` warmup read).
@@ -240,15 +241,25 @@ Details, sweeps and the failure patterns: AlchitryAuTests
 | 110 MHz | `q1` | `k1 y52`       | **10000/10000** lines 0..9999 and 20000..29999 (220 MB/s) |
 | 120 MHz | `q1` | `k1 y52..y68`  | fails: WRITE (Au input timing) and READ      |
 
+These used test lines that are mostly a printable ramp. With random bytes
+(`serial_test.py --random`, `q1 k1`):
+
+| CLK     | delay          | result                                       |
+| ------- | -------------- | -------------------------------------------- |
+| 110 MHz | `y32..y52`     | best 178/200: no clean setting               |
+| 100 MHz | `y40..y64`     | best 185/200                                 |
+| 90 MHz  | `y48`, `y64`   | 195, 199 of 200                              |
+| 80 MHz  | `y56..y104`    | 1-2 failures per 1000 lines at the best `y`  |
+| 70 MHz  | `y88..y104`    | 1000/1000 each; **`y96` 10000/10000** (140 MB/s) |
+
 Settings to use:
 
-- **110 MHz with DQS: `f110,l8,q1,k1,y52`.** The window over all data
-  patterns seen is `y48..y56` at `k1`. Short runs suggested `y48..y76`, but
-  IO1 pulsing low for one transfer while its neighbours switch the other
-  way (lines 25200..25699, `--start` in serial_test.py) fails from `y60`.
-- **100 MHz without DQS: `f100,l8,q0,d8,k2,y116`.** The window is one `y`
-  step wide (`k3 y80` also works); the failures are IO0 reading the old bit
-  while five other lines switch. Fine for tests, not for real data.
+- **Any data: `f70,l8,q1,k1,y96`** (window `y88..y104`), 140 MB/s.
+- **Friendly data only:** 110 MHz with DQS, `f110,l8,q1,k1,y52`, and
+  100 MHz without DQS, `f100,l8,q0,d8,k2,y116`. Both pass 10000 ramp lines
+  and fail random data: ground bounce, short pulses and skew between the
+  lines on the jumper wires (AlchitryAuTests `nucleo_ospi_dtr/README.md`,
+  "Random data").
 - **Up to ~50 MHz without DQS** the delay setting is not critical.
 
 What the firmware needed for this:
@@ -262,7 +273,8 @@ What the firmware needed for this:
   reset. `set_clk` now aborts, switches the delay block off and RCC-resets
   OCTOSPI1 and the I/O manager before each setup.
 - **Au side:** SLEW SLOW + DRIVE 8 on its outputs, against switching noise
-  on the jumper wires (see "What this means in practice").
+  on the jumper wires (see "What this means in practice"). DRIVE 4 was
+  worse with random data.
 
 ## Au side
 
@@ -272,52 +284,65 @@ on C9. The wiring table is in that README.
 ## What this means in practice
 
 Findings from one board at one temperature, on jumper wires, with an FPGA
-as the OSPI device (results in AlchitryAuTests/nucleo_ospi_dtr/README.md). In short: octal DTR at 100-110 MHz works,
-but reliably only with DQS.
+as the OSPI device (results in AlchitryAuTests/nucleo_ospi_dtr/README.md). In short: octal DTR works, but with any
+data only up to about 70 MHz with DQS (140 MB/s) on this wiring. 100-110 MHz
+passes long runs with friendly data and fails with random data.
 
 **1. Use DQS for reads.** Without DQS the H7 samples on its own clock, after
 the round trip CLK out -> device clock-to-out (3-8 ns on the Au) -> wires
 back, while a DTR transfer at 100 MHz lasts 5 ns. The delay block has to
 make up most of that, and the window was one `y` step wide (`k2 y116`):
 temperature, supply or another board would move it. With DQS only the skew
-between strobe and data counts: about 7 steps wide at 100 MHz, and at
-110 MHz `y48..y56` over all data patterns seen, above the 100 MHz DS13313 gives for DQS. That is why
-octal flash and HyperRAM (RWDS) have a strobe. Without one, DTR at these
-rates needs short PCB traces, a fast device and a calibrated delay.
+between strobe and data counts, so the window no longer depends on the
+round trip. That is why octal flash and HyperRAM (RWDS) have a strobe.
+Without one, DTR at these rates needs short PCB traces, a fast device and a
+calibrated delay.
 
-**2. Do a dummy read after every OCTOSPI reconfiguration.** After a clock
+**2. Test with random data.** A test line that is mostly a printable ramp
+passed 10000/10000 at 110 MHz and 1000/1000 at 100 MHz; random bytes
+(`serial_test.py --random`) failed 1 line in 10 at the same settings, and
+no `y` was clean at 80-110 MHz. Ramps and text rarely put a single short
+pulse on one line, or switch most lines the same way at once. A test that
+never sends the worst patterns measures the best case.
+
+**3. Signal integrity sets the limit, not the logic.** Three effects, all
+from 10 cm jumper wires with a few GND wires:
+- ground bounce: when 6-7 outputs fall together, a line that stays low
+  reads 1 (rising together: a line that stays high reads 0). Sampling later
+  avoids it, until the next effect starts.
+- short pulses: a single low transfer between two highs (6-7 ns at
+  70-80 MHz) arrives too narrow and reads 1. Weaker drivers make it worse:
+  DRIVE 4 on the Au cured the ground bounce but broke more pulses.
+- skew between lines: IO3 settles last, IO4/IO5 change first, and DQS
+  samples all lines at one moment.
+
+At 80 MHz and up these windows don't overlap. On a real board: solid
+ground plane, short equal-length traces, ground between the signals, series
+termination; then the 100+ MHz the H7 is rated for becomes realistic.
+
+**4. Do a dummy read after every OCTOSPI reconfiguration.** After a clock
 or delay block change the first read had different latency (shifted by a
 cycle), at 10 MHz with DQS and from 75 MHz up. A 2-byte throwaway read was
 not always enough, a full-length one was (`w196`). Flash drivers often hide
 this by reading the ID or SFDP first. Root cause unknown; it may come from
 setting the delay block by hand, without its calibration.
 
-**3. Writes are the easy direction.** With DHQC the H7 shifts its outputs by
+**5. Writes are the easy direction.** With DHQC the H7 shifts its outputs by
 a quarter cycle, so the data arrives centred on the clock edges. The Au's
 inputs had margin up to about 110 MHz; at 120 MHz the FPGA's input timing
-was the limit, not the H7.
+was the limit, not the H7. (Writes were only checked with the fixed fox
+text, though.)
 
-**4. Signal integrity is the next limit.** When six data lines rose
-together, the two that stayed high read as 0 (ground bounce and crosstalk
-through the wires). Lower drive strength and slew rate on the Au fixed most
-of it; extra ground wires didn't. On a real board: solid ground plane,
-short traces, the lowest drive strength that meets timing, series
-termination on longer traces.
-
-**5. 999/1000 is not a pass for a product.** One failing line in 1000 is a
+**6. 999/1000 is not a pass for a product.** One failing line in 1000 is a
 1e-3 error rate. A product needs zero errors over billions of transfers,
 over temperature and supply. So: run well inside the window, centre the
 delay, calibrate at startup, and use CRC or read-back where data matters.
-Test with worst-case data, too: 10000 clean lines at 110 MHz `y60` missed a
-pattern (one short pulse on IO1 between opposite-switching neighbours) that
-then failed most lines in 25200..25399. It moved the window's late edge
-from `y76` to `y56`.
 
-**6. FPGA as the OSPI device.** Check the differential pair partner of NCS
+**7. FPGA as the OSPI device.** Check the differential pair partner of NCS
 and CLK: here a data line glitched NCS through its pair partner (fixed with
 a chip-select glitch filter). An FPGA's clock-to-out (3-8 ns) is much worse
 than a memory chip's, so an FPGA peripheral needs DQS even more.
 
-Bottom line: DTR with DQS at 100-110 MHz (200-220 MB/s) is realistic on an
-H7 with a decent layout and a warmup read. Without DQS, stay around 50 MHz
-unless the delay can be calibrated against temperature.
+Bottom line: on jumper wires, octal DTR with DQS is reliable for any data
+at 70 MHz (`k1 y96`, window `y88..y104`: 10000 random lines clean). The
+higher rates need a proper board, not other settings.
