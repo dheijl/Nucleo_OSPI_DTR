@@ -27,6 +27,8 @@
 //            y0 = bypassed, y1..y128 = unit delay n-1, not calibrated
 //   k<n>     delay block tap (phase), 1..12, default 1: the delay is about
 //            k x (unit delay), see dlyb_init
+//   w<n>     warmup read before the first exchange after a setup: n bytes,
+//            even, 0..196 (default 196; w0 = off), see need_warmup
 //   t        do one transaction now, without waiting for DRQ (scope checks)
 //   ?        print the current settings
 //
@@ -148,11 +150,15 @@ the quick brown fox jumps over the lazy dog0123456789THE QUICK BROWN FOX JUMPS O
 static uint8_t txbuf[256];
 static uint8_t rxbuf[256];
 
-// The first transfer after a setup (f, l, d, q, k, y) has one CLK cycle more
-// read latency at higher rates with the delay block on (75 MHz and up), so
-// its READ data is shifted; waiting longer doesn't help, only a transfer
+// The first transfer after a setup (f, l, d, q, k, y, w) has different read
+// latency with the delay block on (seen from 75 MHz up, and at 10 MHz with
+// DQS), so its READ data is shifted; waiting longer doesn't help, only a transfer
 // does. transaction() does one throwaway read first when this is set.
+// A 2-byte warmup was enough at 100 and 110 MHz, but not at 10 MHz with DQS
+// (q1 k1 y64: line 0 failed with w0 and w2, passed with w196). A full-length
+// read costs nothing that matters, once per setup.
 static bool need_warmup = true;
+static uint32_t warmup_bytes = 196; // w<n>
 
 static void init_pins();
 static bool set_clk(uint32_t mhz);
@@ -193,14 +199,14 @@ void loop()
 static void transaction()
 {
   size_t count = strlen(tqbf); // 196: even, as octal DTR without DQS needs
-  if (need_warmup) {
+  if (need_warmup && warmup_bytes) {
     // throwaway read (see need_warmup); the Au just returns its buffer
-    if (!(ospi_cmd(read_op(), dummy, 2, use_dqs)
+    if (!(ospi_cmd(read_op(), dummy, warmup_bytes, use_dqs)
           && HAL_OSPI_Receive(&hospi, rxbuf, OSPI_TIMEOUT_MS) == HAL_OK)) {
       HAL_OSPI_Abort(&hospi);
     }
-    need_warmup = false;
   }
+  need_warmup = false;
   memset(txbuf, 0xff, sizeof(txbuf)); // also the write padding
   memcpy(txbuf, tqbf, count);
   memset(rxbuf, 0, sizeof(rxbuf));
@@ -422,7 +428,7 @@ static void print_settings()
   if (dly_setting) {
     dly = "y" + String(dly_setting) + " k" + String(dly_tap) + " (tap " + String(dly_tap) + ", unit " + String(dly_setting - 1) + ", not calibrated)";
   }
-  Serial.println("Bus: " + String(lines) + " line(s) DTR, " + String(dummy) + " dummy cycles, DQS " + (use_dqs ? "on" : "off") + ", delay block " + dly);
+  Serial.println("Bus: " + String(lines) + " line(s) DTR, " + String(dummy) + " dummy cycles, DQS " + (use_dqs ? "on" : "off") + ", delay block " + dly + ", warmup " + String(warmup_bytes) + " bytes");
 }
 
 // check commands entered on serial port (see the top of this file);
@@ -486,6 +492,15 @@ static bool poll_commands()
         Serial.println("delay block setting must be 0..128");
       }
       break;
+    case 'w':
+      if (v <= 196 && v % 2 == 0) {
+        warmup_bytes = v;
+        print_settings();
+      }
+      else {
+        Serial.println("warmup bytes must be even, 0..196");
+      }
+      break;
     case 't':
       go = true;
       break;
@@ -493,7 +508,7 @@ static bool poll_commands()
       print_settings();
       break;
     }
-    if (line[0] != 0 && strchr("fldqky", line[0])) {
+    if (line[0] != 0 && strchr("fldqkyw", line[0])) {
       need_warmup = true;
     }
     len = 0;
