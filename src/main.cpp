@@ -148,6 +148,12 @@ the quick brown fox jumps over the lazy dog0123456789THE QUICK BROWN FOX JUMPS O
 static uint8_t txbuf[256];
 static uint8_t rxbuf[256];
 
+// The first transfer after a setup (f, l, d, q, k, y) has one CLK cycle more
+// read latency at higher rates with the delay block on (75 MHz and up), so
+// its READ data is shifted; waiting longer doesn't help, only a transfer
+// does. transaction() does one throwaway read first when this is set.
+static bool need_warmup = true;
+
 static void init_pins();
 static bool set_clk(uint32_t mhz);
 static bool ospi_init();
@@ -187,6 +193,14 @@ void loop()
 static void transaction()
 {
   size_t count = strlen(tqbf); // 196: even, as octal DTR without DQS needs
+  if (need_warmup) {
+    // throwaway read (see need_warmup); the Au just returns its buffer
+    if (!(ospi_cmd(read_op(), dummy, 2, use_dqs)
+          && HAL_OSPI_Receive(&hospi, rxbuf, OSPI_TIMEOUT_MS) == HAL_OK)) {
+      HAL_OSPI_Abort(&hospi);
+    }
+    need_warmup = false;
+  }
   memset(txbuf, 0xff, sizeof(txbuf)); // also the write padding
   memcpy(txbuf, tqbf, count);
   memset(rxbuf, 0, sizeof(rxbuf));
@@ -478,6 +492,9 @@ static bool poll_commands()
     case '?':
       print_settings();
       break;
+    }
+    if (line[0] != 0 && strchr("fldqky", line[0])) {
+      need_warmup = true;
     }
     len = 0;
   }
