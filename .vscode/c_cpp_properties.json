@@ -8,7 +8,7 @@
         {
             "name": "PlatformIO",
             "includePath": [
-                "/home/danny/Documenten/GitHub/Nucleo_OSPI/src",
+                "/home/danny/Documenten/GitHub/Nucleo_OSPI_DTR/src",
                 "/home/danny/.platformio/packages/framework-arduinoststm32/cores/arduino/avr",
                 "/home/danny/.platformio/packages/framework-arduinoststm32/cores/arduino/stm32",
                 "/home/danny/.platformio/packages/framework-arduinoststm32/cores/arduino/api/deprecated",
@@ -53,7 +53,7 @@
             "browse": {
                 "limitSymbolsToIncludedHeaders": true,
                 "path": [
-                    "/home/danny/Documenten/GitHub/Nucleo_OSPI/src",
+                    "/home/danny/Documenten/GitHub/Nucleo_OSPI_DTR/src",
                     "/home/danny/.platformio/packages/framework-arduinoststm32/cores/arduino/avr",
                     "/home/danny/.platformio/packages/framework-arduinoststm32/cores/arduino/stm32",
                     "/home/danny/.platformio/packages/framework-arduinoststm32/cores/arduino/api/deprecated",

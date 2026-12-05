@@ -270,7 +270,17 @@ static bool set_clk(uint32_t mhz)
 
   static bool begun = false;
   if (begun) {
+    HAL_OSPI_Abort(&hospi);
     HAL_OSPI_DeInit(&hospi); // change the kernel clock only while OCTOSPI1 is off
+    // DeInit alone is not enough: after failed reads at 100 MHz with the
+    // delay block on, every later read (any rate, any y/k) returned all 0x00
+    // until the Nucleo was reset. So reset OCTOSPI1 (with its delay block)
+    // and the OCTOSPI I/O manager completely before setting them up again.
+    DLYB_OCTOSPI1->CR = 0;
+    __HAL_RCC_OSPI1_FORCE_RESET();
+    __HAL_RCC_IOMNGR_FORCE_RESET();
+    __HAL_RCC_OSPI1_RELEASE_RESET();
+    __HAL_RCC_IOMNGR_RELEASE_RESET();
   }
 
   RCC_PeriphCLKInitTypeDef clk = {};
