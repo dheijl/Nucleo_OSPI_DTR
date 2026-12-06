@@ -34,6 +34,18 @@
 //   t        do one transaction now, without waiting for DRQ (scope checks)
 //   ?        print the current settings
 //
+// Loopback test (loop_test.py in the Au project drives it):
+//   r<n>     run n loopback transfers (r0 = until stopped): each writes
+//            pseudo-random data to the Au with a loop write (opcode + 0x10),
+//            reads it back with a loop read and compares. Any character
+//            received stops the run. Prints only errors, a progress line
+//            per second and a summary (see loop_run for the format).
+//   n<n>     bytes per loopback transfer, even, 2..256 (default 256)
+//   z<n>     seed for the loopback data (default 1); transfer i of a run
+//            gets the same data for the same seed and length
+//   v<n>     v1: after each loopback error also print the bytes read, the
+//            bytes written and those of a second read (hex), v0 = off
+//
 // There is no sample shift (s<n> in Nucleo_OSPI): RM0468 requires SSHIFT = 0
 // with DTR data; the OCTOSPI then samples half a cycle after the edge the Au
 // sends on. The Au's clock-to-out time plus the wires (~8-10 ns) is longer
@@ -149,8 +161,15 @@ const char* tqbf =
 "the quick brown fox jumps over the lazy dog0123456789THE QUICK BROWN FOX JUMPS OVER THE LAZY DOG\r\n\
 the quick brown fox jumps over the lazy dog0123456789THE QUICK BROWN FOX JUMPS OVER THE LAZY DOG\r\n";
 
-static uint8_t txbuf[256];
-static uint8_t rxbuf[256];
+// 256 bytes + the write padding (2 bytes on 8 lines)
+static uint8_t txbuf[260];
+static uint8_t rxbuf[260];
+static uint8_t rxbuf2[260]; // loopback: second read after an error
+
+// loopback test settings (n, z, v)
+static uint32_t loop_len = 256;
+static uint32_t loop_seed = 1;
+static bool loop_dump = false;
 
 // The first transfer after a setup (f, l, d, q, k, y, w) has different read
 // latency with the delay block on (seen from 75 MHz up, and at 10 MHz with
@@ -173,9 +192,8 @@ static void transaction();
 static void print_settings();
 static bool wait_sdata();
 static bool poll_commands();
-#ifdef DEBUG
+static void loop_run(uint32_t count);
 static void print_hex(uint8_t x);
-#endif
 
 void setup()
 {
@@ -250,6 +268,186 @@ static void transaction()
 #endif
   auto tt = et - st;
   Serial.println("Elapsed: " + String(tt) + " micros for " + String(2 * count) + " bytes, per byte: " + String((float)tt / (float)(2 * count), 3) + " micros");
+}
+
+// ------------------------------------------------------------- loopback test
+// The Au's loop opcodes (its normal opcode + 0x10): a loop write stores the
+// data like a write but doesn't echo it to the serial port or touch DRQ; a
+// loop read returns what the last write stored.
+
+static bool loop_write(uint8_t* data, uint32_t n)
+{
+  // data must have write_pad() bytes of 0xFF after n
+  return ospi_cmd(write_op() + 0x10, 0, n + write_pad(), false)
+    && HAL_OSPI_Transmit(&hospi, data, OSPI_TIMEOUT_MS) == HAL_OK;
+}
+
+static bool loop_read(uint8_t* data, uint32_t n)
+{
+  memset(data, 0, n);
+  return ospi_cmd(read_op() + 0x10, dummy, n, use_dqs)
+    && HAL_OSPI_Receive(&hospi, data, OSPI_TIMEOUT_MS) == HAL_OK;
+}
+
+static uint32_t mix32(uint32_t x)
+{
+  x ^= x >> 16;
+  x *= 0x7feb352dU;
+  x ^= x >> 15;
+  x *= 0x846ca68bU;
+  x ^= x >> 16;
+  return x;
+}
+
+// the data of transfer i: xorshift32, seeded from loop_seed and i
+static void loop_data(uint32_t i, uint8_t* p, uint32_t n)
+{
+  uint32_t s = mix32(loop_seed * 0x9E3779B9U + i);
+  if (s == 0) {
+    s = 1;
+  }
+  for (uint32_t k = 0; k < n; k += 4) {
+    s ^= s << 13;
+    s ^= s >> 17;
+    s ^= s << 5;
+    for (uint32_t b = 0; b < 4 && k + b < n; b++) {
+      p[k + b] = s >> (8 * b);
+    }
+  }
+}
+
+static void print_bytes(const char* prefix, const uint8_t* p, uint32_t n)
+{
+  Serial.print(prefix);
+  for (uint32_t k = 0; k < n; k++) {
+    print_hex(p[k]);
+  }
+  Serial.println();
+}
+
+// One error line:
+//   ERR <i> <kind>: <bad> bytes wrong (<first>..<last>), byte <first> got xx want yy, bits xx[, <shape>]
+// bits: all bits that were wrong in any byte, ORed (8 lines: bit n = IOn).
+static void loop_report(uint32_t i, const char* kind, const uint8_t* got, const uint8_t* want, uint32_t n)
+{
+  uint32_t first = n, last = 0, bad = 0;
+  uint8_t bits = 0;
+  for (uint32_t k = 0; k < n; k++) {
+    if (got[k] != want[k]) {
+      if (first == n) {
+        first = k;
+      }
+      last = k;
+      bad++;
+      bits |= got[k] ^ want[k];
+    }
+  }
+  if (bad == 0) {
+    return;
+  }
+  bool all_ff = true, late = first > 0, early = true;
+  for (uint32_t k = first; k < n; k++) {
+    all_ff = all_ff && got[k] == 0xFF;
+    late = late && got[k] == want[k - 1];
+    early = early && (k + 1 >= n || got[k] == want[k + 1]);
+  }
+  Serial.print("ERR " + String(i) + " " + kind + ": " + String(bad) + " bytes wrong (" + String(first) + ".." + String(last) + "), byte " + String(first) + " got ");
+  print_hex(got[first]);
+  Serial.print(" want ");
+  print_hex(want[first]);
+  Serial.print(", bits ");
+  print_hex(bits);
+  if (bad > 1) {
+    Serial.print(all_ff ? ", all FF from there on" : late ? ", one byte late from there on" : early ? ", one byte early from there on" : "");
+  }
+  Serial.println();
+}
+
+// Run `count` loopback transfers (0 = until a character arrives). Output:
+//   LOOP: <count> transfers of <n> bytes, seed <seed>, <lines> line(s)
+//   ERR ...        per bad transfer, see loop_report; kind is
+//                    READ   the first read was wrong, a second read was right
+//                    WRITE  both reads returned the same wrong data: the Au
+//                           stored it wrong, or a read error that repeats
+//                           exactly with the same data (common on hardware:
+//                           a hint, not proof)
+//                    READ2  both reads wrong, differently
+//                    XFER   the OCTOSPI transfer itself failed (HAL error)
+//   GOT:/WANT:/AGAIN: <hex>   with v1, after each ERR line
+//   PROG <done> <errors> <ms>  about once a second
+//   END <done> <errors> read <n> write <n> read2 <n> xfer <n> ms <ms>[ stopped]
+static void loop_run(uint32_t count)
+{
+  const uint32_t n = loop_len;
+  Serial.println("LOOP: " + (count ? String(count) : String("until stopped,")) + " transfers of " + String(n) + " bytes, seed " + String(loop_seed) + ", " + String(lines) + " line(s)");
+  if (need_warmup && warmup_bytes) {
+    // throwaway read (see need_warmup)
+    if (!(ospi_cmd(read_op() + 0x10, dummy, warmup_bytes, use_dqs)
+          && HAL_OSPI_Receive(&hospi, rxbuf, OSPI_TIMEOUT_MS) == HAL_OK)) {
+      HAL_OSPI_Abort(&hospi);
+    }
+  }
+  need_warmup = false;
+  digitalWrite(LED_RED, LOW);
+  uint32_t errors = 0, n_read = 0, n_write = 0, n_read2 = 0, n_xfer = 0;
+  uint32_t done = 0;
+  bool stopped = false;
+  uint32_t t0 = millis();
+  uint32_t t_prog = t0;
+  memset(txbuf, 0xff, sizeof(txbuf)); // the write padding stays 0xFF
+  for (uint32_t i = 0; count == 0 || i < count; i++) {
+    if (Serial.available()) {
+      while (Serial.available()) {
+        Serial.read();
+      }
+      stopped = true;
+      break;
+    }
+    loop_data(i, txbuf, n);
+    bool ok = loop_write(txbuf, n) && loop_read(rxbuf, n);
+    if (!ok) {
+      Serial.println("ERR " + String(i) + " XFER: HAL error 0x" + String(HAL_OSPI_GetError(&hospi), HEX));
+      HAL_OSPI_Abort(&hospi);
+      n_xfer++;
+      errors++;
+      digitalWrite(LED_RED, HIGH);
+    }
+    else if (memcmp(rxbuf, txbuf, n) != 0) {
+      errors++;
+      digitalWrite(LED_RED, HIGH);
+      bool ok2 = loop_read(rxbuf2, n);
+      if (!ok2) {
+        HAL_OSPI_Abort(&hospi);
+      }
+      const char* kind;
+      if (ok2 && memcmp(rxbuf2, txbuf, n) == 0) {
+        kind = "READ";
+        n_read++;
+      }
+      else if (ok2 && memcmp(rxbuf2, rxbuf, n) == 0) {
+        kind = "WRITE";
+        n_write++;
+      }
+      else {
+        kind = "READ2";
+        n_read2++;
+      }
+      loop_report(i, kind, rxbuf, txbuf, n);
+      if (loop_dump) {
+        print_bytes("GOT: ", rxbuf, n);
+        print_bytes("WANT: ", txbuf, n);
+        print_bytes("AGAIN: ", rxbuf2, n);
+      }
+    }
+    done = i + 1;
+    uint32_t now = millis();
+    if (now - t_prog >= 1000) {
+      t_prog = now;
+      digitalToggle(LED_GREEN);
+      Serial.println("PROG " + String(done) + " " + String(errors) + " " + String(now - t0));
+    }
+  }
+  Serial.println("END " + String(done) + " " + String(errors) + " read " + String(n_read) + " write " + String(n_write) + " read2 " + String(n_read2) + " xfer " + String(n_xfer) + " ms " + String(millis() - t0) + (stopped ? " stopped" : ""));
 }
 
 // OCTOSPIM port 1 pins as AF, very high speed. The datasheet's OCTOSPI timings
@@ -436,6 +634,7 @@ static void print_settings()
     dly = "y" + String(dly_setting) + " k" + String(dly_tap) + " (tap " + String(dly_tap) + ", unit " + String(dly_setting - 1) + ", not calibrated)";
   }
   Serial.println("Bus: " + String(lines) + " line(s) DTR, " + String(dummy) + " dummy cycles, DQS " + (use_dqs ? "on" : "off") + ", delay block " + dly + ", warmup " + String(warmup_bytes) + " bytes, write " + (echo_mode ? "echo" : "fox"));
+  Serial.println("Loop: " + String(loop_len) + " bytes, seed " + String(loop_seed) + ", dump " + (loop_dump ? "on" : "off"));
 }
 
 // check commands entered on serial port (see the top of this file);
@@ -518,9 +717,31 @@ static bool poll_commands()
     case '?':
       print_settings();
       break;
+    case 'n':
+      if (v >= 2 && v <= 256 && v % 2 == 0) {
+        loop_len = v;
+        print_settings();
+      }
+      else {
+        Serial.println("loop bytes must be even, 2..256");
+      }
+      break;
+    case 'z':
+      loop_seed = v;
+      print_settings();
+      break;
+    case 'v':
+      loop_dump = v != 0;
+      print_settings();
+      break;
     }
     if (line[0] != 0 && strchr("fldqkyw", line[0])) {
       need_warmup = true;
+    }
+    if (line[0] == 'r') {
+      len = 0;
+      loop_run(v); // after the warmup flag above
+      continue;
     }
     len = 0;
   }
@@ -545,7 +766,6 @@ static bool wait_sdata()
   return drq;
 }
 
-#ifdef DEBUG
 static void print_hex(uint8_t x)
 {
   if (x < 16) {
@@ -553,4 +773,3 @@ static void print_hex(uint8_t x)
   }
   Serial.print(x, HEX);
 }
-#endif

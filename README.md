@@ -161,8 +161,23 @@ order; Macronix mode swaps byte pairs in octal DTR).
 | `e<n>`   | write data: `e0` the fox text (default), `e1` the bytes just read |
 | `t`      | one transaction now, without DRQ (scope checks)          |
 | `?`      | print CLK and bus settings                               |
+| `r<n>`   | loopback test: n transfers (`r0` until stopped), see below |
+| `n<n>`   | loopback bytes per transfer, even, 2..256 (default 256)  |
+| `z<n>`   | loopback data seed (default 1)                           |
+| `v<n>`   | `v1`: hex of the data after each loopback error          |
 
 There is no `s<n>` any more: DTR needs the sample shift off.
+
+**Loopback test** (`r<n>`, driven by AlchitryAuTests
+`nucleo_ospi_dtr/loop_test.py`): per transfer the Nucleo writes
+pseudo-random data with the Au's loop write (opcode + 0x10: stored, not
+echoed, no DRQ), reads it back with a loop read and compares. On a mismatch
+it reads again: `READ` = second read right, `WRITE` = same wrong data twice
+(stored wrong, or, often, a read error that repeats with the same data), `READ2` = both wrong
+differently, `XFER` = HAL error. Only error lines, a progress line per
+second (`PROG`) and a summary (`END`) are printed, so it runs at about
+17,800 transfers of 256 bytes per second instead of the ~10 lines per
+second of the serial round trip. Any character received stops a run.
 
 ### Transaction format
 
@@ -253,7 +268,33 @@ These used test lines that are mostly a printable ramp. With random bytes
 | 70 MHz  | `y88..y104`    | 1000/1000 each; **`y96` 10000/10000** (140 MB/s) |
 | 75 MHz  | `y76..y100`    | `y84` 10000/10000 (seed 3), **`y88` 10000/10000** (seed 2), reads and writes (`e1`), 150 MB/s |
 | 80 MHz  | `y48..y92`     | with extra GND: `y80` 2 x 10000 (seeds 2, 3), `y48..y88` 1000/1000 each, `y96` 999 (IO4) |
-| 90 MHz  | ~`y62..y68`    | with extra GND: **`y64` 2 x 10000** (180 MB/s); `y60` ~1e-3 (IO7), `y48` 998, `y72` 997 |
+| 90 MHz  | ~`y62..y68`    | with extra GND: `y64` 2 x 10000; `y60` ~1e-3 (IO7), `y48` 998, `y72` 997 |
+
+Loopback runs (`r<n>`, setup C, `l8 q1 k1`, 256 random bytes per transfer):
+
+| CLK     | `y`   | transfers | bad | per transfer | READ / WRITE |
+| ------- | ----- | --------- | --- | ------------ | ------------ |
+| 80 MHz  | `y56` | 100,000   | 7   | 7e-5         | 0 / 7        |
+| 80 MHz  | `y68` | 100,000   | 1   | 1e-5         | 0 / 1        |
+| 80 MHz  | `y80` | 2 x 1,000,000 (seeds 1, 7) | 0 | < 1e-6 | 0 / 0   |
+| 80 MHz  | `y92` | 100,000   | 9   | 9e-5         | 6 / 3        |
+| 90 MHz  | `y64` | 261,030   | 47  | 1.8e-4       | 12 / 35      |
+| 100 MHz | `y50` | 37,015    | 51  | 1.4e-3       | 9 / 42       |
+
+At 80 MHz the window over long runs is about `y72..y88` (not the
+`y48..y92` of 1000-line runs). The `y56` failures were the same transfers
+as at 90 MHz `y64`, classed WRITE, and a larger `y` removes them: read
+errors from sampling too early, so the 90 MHz errors were probably mostly
+reads too.
+
+So the 2 x 10000 clean lines at 90 MHz were luck. The errors are single
+bits on IO0, IO1, IO4-IO7 and depend on the data. Most were classed
+WRITE, but that class is not reliable: a read error that repeats exactly
+looks the same, and the SDR tests showed such errors going away with a
+larger `y`. They also depend
+on the data (the same transfers failed at 90 and 100 MHz). **80 MHz is the
+realistic limit** of this setup; 90 MHz may or may not work depending on
+the wiring.
 
 75 MHz was measured after removing the unused Ft board between the Au and
 the Br (2026-12-06); the rest with it in place, except the second 80 MHz
@@ -278,8 +319,8 @@ Recommended settings per CLK rate:
 | 50 MHz  | 100  | `q0 k1 y64`                | `y32..y128`   | ramp | A | 50 lines each |
 | 70 MHz  | 140  | `k1 y96`                   | `y88..y104`   | random | A | 10000 |
 | 75 MHz  | 150  | `k1 y88`                   | `y76..y100`   | random | B | 2 x 10000 |
-| 80 MHz  | 160  | `k1 y80` (centre ~`y72`)   | `y48..y92` (early edge below `y48`) | random | C | `y80` 2 x 10000; `y48..y88` 1000 each |
-| 90 MHz  | 180  | **`k1 y64`**               | ~`y62..y68` (`y60` ~1e-3 on IO7, `y72` 3/1000 on IO1/4/5) | random | C | 2 x 10000 |
+| 80 MHz  | 160  | **`k1 y80`**               | `y72..y88` in long runs (`y48..y92` in 1000-line runs) | random | C | `y80` 2 x 10000 lines, 2 x 1,000,000 loop transfers clean; `y68`, `y92` ~1e-5..1e-4 |
+| 90 MHz  | 180  | `k1 y64`                   | none: 1.8e-4 errors per transfer | random | C | 2 x 10000 lines; 261,030 loop transfers: 47 bad |
 | 100 MHz | 200  | `k1 y62`                   | `y48..y76`    | ramp only; random best 185/200 | A | 1000 |
 | 110 MHz | 220  | `k1 y52`                   | `y48..y56`    | ramp only; random best 178/200 | A | 2 x 10000 |
 | 120 MHz | -    | fails (WRITE and READ)     | -             | - | A | - |
@@ -293,15 +334,17 @@ are checked with random data too; lines are 196 bytes from 75 MHz on.
   are probably wider now.
 - 100 and 110 MHz were not tried with random data after the GND change.
   Given what it did at 80-90 MHz, that is worth a sweep (start at `y48..y56`).
-- 90 MHz has little margin (a few `y` steps over long runs); 80 MHz has
-  40+ steps. For something that has to keep working over temperature, use
-  80 MHz.
+- 80 MHz is the realistic limit: no error in 2 x 1,000,000 loop
+  transfers at `y80`, with about 8 `y` steps of margin each way (`y68` and
+  `y92` already show 1e-5..1e-4). 90 MHz may or may not work, depending on the
+  wiring.
 
 Settings to use:
 
-- **Any data, robust: `f80,l8,q1,k1,y80`** (window `y48..y92`), 160 MB/s;
-  **fastest: `f90,l8,q1,k1,y64`** (window a few steps), 180 MB/s. Both
-  reads and writes, with the extra GND wire twisted with IO3.
+- **Any data: `f80,l8,q1,k1,y80`** (window about `y72..y88`), 160 MB/s, reads
+  and writes, with the extra GND wire twisted with IO3. This is the
+  realistic limit. `f90,l8,q1,k1,y64` (180 MB/s) may or may not work
+  depending on the wiring: 1.8e-4 bad transfers here.
 - **Friendly data only:** 110 MHz with DQS, `f110,l8,q1,k1,y52`, and
   100 MHz without DQS, `f100,l8,q0,d8,k2,y116`. Both pass 10000 ramp lines
   and fail random data: ground bounce, short pulses and skew between the
@@ -337,11 +380,11 @@ on C9. The wiring table is in that README.
 ## What this means in practice
 
 Findings from one board at one temperature, on jumper wires, with an FPGA
-as the OSPI device (results in AlchitryAuTests/nucleo_ospi_dtr/README.md). In short: octal DTR works, but with any
-data up to about 90 MHz with DQS (180 MB/s) on this wiring, after adding one
-GND wire twisted with IO3 (75 MHz without it). 100-110 MHz passes long runs
-with friendly data and failed with random data (not retried since the GND
-change).
+as the OSPI device (results in AlchitryAuTests/nucleo_ospi_dtr/README.md). In short: octal DTR works, with any
+data, up to 80 MHz with DQS (160 MB/s) on this wiring, after adding one GND
+wire twisted with IO3 (75 MHz without it). 90 MHz may or may not work
+depending on the wiring (1.8e-4 errors per transfer here). 100-110 MHz
+passes long runs with friendly data and fails with random data.
 
 **1. Use DQS for reads.** Without DQS the H7 samples on its own clock, after
 the round trip CLK out -> device clock-to-out (3-8 ns on the Au) -> wires
@@ -372,8 +415,8 @@ from 10 cm jumper wires with a few GND wires:
   samples all lines at one moment.
 
 With the original GND wires these windows didn't overlap at 80 MHz and up.
-One extra GND wire, twisted with IO3, changed that: 80 MHz got a window of
-40+ `y` steps and 90 MHz a narrow one. Ground is the weak point of a jumper
+One extra GND wire, twisted with IO3, changed that: 80 MHz got a window
+(about `y72..y88` over millions of transfers) and 90 MHz almost none. Ground is the weak point of a jumper
 wire setup. On a real board: solid
 ground plane, short equal-length traces, ground between the signals, series
 termination; then the 100+ MHz the H7 is rated for becomes realistic.
@@ -391,7 +434,8 @@ random data (Nucleo `e1`: write back what was read) writes were clean at
 70 MHz (1000 lines), 75, 80 and 90 MHz (2 x 10000 lines each) and 100 MHz (438 lines, while reads failed 1 line in
 15), and failed 3 lines in 1000 at 110 MHz: a 0 read as 1 on IO4/IO5. With
 the fox text they had passed up to 110 MHz; at 120 MHz the FPGA's input
-timing was the limit, not the H7.
+timing was the limit, not the H7. The much longer loopback runs found
+errors at 90 and 100 MHz too, but can't reliably say in which direction.
 
 **6. 999/1000 is not a pass for a product.** One failing line in 1000 is a
 1e-3 error rate. A product needs zero errors over billions of transfers,
@@ -404,8 +448,10 @@ a chip-select glitch filter). An FPGA's clock-to-out (3-8 ns) is much worse
 than a memory chip's, so an FPGA peripheral needs DQS even more.
 
 Bottom line: on jumper wires with an extra GND wire twisted with IO3, octal
-DTR with DQS is reliable for any data at 80 MHz (`k1 y80`, window
-`y48..y92`) and works at 90 MHz (`k1 y64`, a window of a few steps), both
-2 x 10000 random lines clean, reads and writes. For another rate, start at
+DTR with DQS is reliable for any data at 80 MHz (`k1 y80`, window about
+`y72..y88`, 2 x 1,000,000 random 256-byte loopback transfers without an
+error). That is the realistic limit of this setup. 90 MHz (`k1 y64`) may
+or may not work depending on the wiring: it passed 2 x 10000 random lines,
+but the loopback test found 1.8e-4 errors per transfer. For another rate, start at
 `y = 10500 / f(MHz) - 54` and sweep. The higher rates need a proper board,
 not other settings.
