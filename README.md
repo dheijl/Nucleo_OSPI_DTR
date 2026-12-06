@@ -277,6 +277,7 @@ Loopback runs (`r<n>`, setup C, `l8 q1 k1`, 256 random bytes per transfer):
 | 80 MHz  | `y56` | 100,000   | 7   | 7e-5         | 0 / 7        |
 | 80 MHz  | `y68` | 100,000   | 1   | 1e-5         | 0 / 1        |
 | 80 MHz  | `y80` | 2 x 1,000,000 (seeds 1, 7) | 0 | < 1e-6 | 0 / 0   |
+| 80 MHz  | `y80` | 48,580,114 (seed 3, 46 min) | 0 | < 6e-8 | 0 / 0  |
 | 80 MHz  | `y92` | 100,000   | 9   | 9e-5         | 6 / 3        |
 | 90 MHz  | `y64` | 261,030   | 47  | 1.8e-4       | 12 / 35      |
 | 100 MHz | `y50` | 37,015    | 51  | 1.4e-3       | 9 / 42       |
@@ -319,7 +320,7 @@ Recommended settings per CLK rate:
 | 50 MHz  | 100  | `q0 k1 y64`                | `y32..y128`   | ramp | A | 50 lines each |
 | 70 MHz  | 140  | `k1 y96`                   | `y88..y104`   | random | A | 10000 |
 | 75 MHz  | 150  | `k1 y88`                   | `y76..y100`   | random | B | 2 x 10000 |
-| 80 MHz  | 160  | **`k1 y80`**               | `y72..y88` in long runs (`y48..y92` in 1000-line runs) | random | C | `y80` 2 x 10000 lines, 2 x 1,000,000 loop transfers clean; `y68`, `y92` ~1e-5..1e-4 |
+| 80 MHz  | 160  | **`k1 y80`**               | `y72..y88` in long runs (`y48..y92` in 1000-line runs) | random | C | `y80` 2 x 10000 lines, 2 x 1,000,000 and 48,580,114 (46 min) loop transfers clean; `y68`, `y92` ~1e-5..1e-4 |
 | 90 MHz  | 180  | `k1 y64`                   | none: 1.8e-4 errors per transfer | random | C | 2 x 10000 lines; 261,030 loop transfers: 47 bad |
 | 100 MHz | 200  | `k1 y62`                   | `y48..y76`    | ramp only; random best 185/200 | A | 1000 |
 | 110 MHz | 220  | `k1 y52`                   | `y48..y56`    | ramp only; random best 178/200 | A | 2 x 10000 |
@@ -335,7 +336,8 @@ are checked with random data too; lines are 196 bytes from 75 MHz on.
 - 100 and 110 MHz were not tried with random data after the GND change.
   Given what it did at 80-90 MHz, that is worth a sweep (start at `y48..y56`).
 - 80 MHz is the realistic limit: no error in 2 x 1,000,000 loop
-  transfers at `y80`, with about 8 `y` steps of margin each way (`y68` and
+  transfers at `y80`, nor in a 46-minute run of 48.6 million (12.4 GB each
+  way, error rate below about 1.5e-11 per bit), with about 8 `y` steps of margin each way (`y68` and
   `y92` already show 1e-5..1e-4). 90 MHz may or may not work, depending on the
   wiring.
 
@@ -449,7 +451,7 @@ than a memory chip's, so an FPGA peripheral needs DQS even more.
 
 Bottom line: on jumper wires with an extra GND wire twisted with IO3, octal
 DTR with DQS is reliable for any data at 80 MHz (`k1 y80`, window about
-`y72..y88`, 2 x 1,000,000 random 256-byte loopback transfers without an
+`y72..y88`, 48.6 million random 256-byte loopback transfers in 46 minutes, plus 2 x 1,000,000, without an
 error). That is the realistic limit of this setup. 90 MHz (`k1 y64`) may
 or may not work depending on the wiring: it passed 2 x 10000 random lines,
 but the loopback test found 1.8e-4 errors per transfer. For another rate, start at
