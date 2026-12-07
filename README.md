@@ -170,7 +170,7 @@ order; Macronix mode swaps byte pairs in octal DTR).
 | `c<n>`   | calibrate `y` at the current `k` with n PRBS reads per y (default 1000), see below |
 | `i<n>[:<hex>]` | the Au's input delay: IDELAY tap 0..31 (78 ps each) on all its IO inputs, or on the lines in the hex mask (`i3:81` = IO0 and IO7); prints the taps the Au reports |
 | `j<n>`   | the Au's CLK input delay: IDELAY tap 0..31 (the Au samples later, and sends read data later); prints the taps |
-| `cw<n>`  | calibrate the Au's write sampling with n PRBS writes per skew value (default 1000), see below |
+| `cw<n>`  | calibrate the Au's write sampling per IO line with n PRBS writes per skew value (default 1000), see below |
 
 There is no `s<n>` any more: DTR needs the sample shift off.
 
@@ -222,13 +222,20 @@ tap, bits 23..16 the lines (0 = all), bit 24 = CLK; no data phase. A data
 tap makes the Au sample earlier in each transfer, a CLK tap later.
 `cw<n>` sweeps the skew s = data tap - CLK tap from -31 to 31 (s >= 0:
 data tap s, CLK 0; s < 0: data 0, CLK tap -s), checks the taps in the
-status (bytes 20..28), then sends n PRBS writes back to back and reads the
-Au's write counters (status bytes 12..19, two reads that agree) after
-every 100: bad writes, writes the Au didn't count and HAL errors are bad;
-an s stops after 10. Then the middle of the longest clean run is set
-(`CALW <s> <bad> <done>` per s, then `CALW: clean s<a>..s<b> ... set
-s<c> (data tap <d>, CLK tap <k>)`). No clean s, or a character received,
-sets the taps back.
+status (bytes 20..28), then sends n PRBS writes, each followed by a status
+read: its bad bits (byte 10) say which IO lines failed (a bad status is
+only believed if two reads agree; a HAL error, lost write or wrong seed
+counts for all lines). An s stops once every line in use has 10 bad
+writes. Each line then gets the middle of its own longest clean run; CLK
+gets minus the earliest middle and each line's data tap its middle plus
+that, so every line samples in the middle of its own window (per-line
+deskew). Output: `CALW <s> <bad> <done> <IO0> .. <IO7>` per s (bad writes
+on any line, writes done, bad writes per line), `CALW: all lines clean
+...`, `CALW: IO<k> clean s<a>..s<b> ..., middle s<m>` per line, then
+`CALW: set CLK tap <c>, data taps <d0> .. <d7> (-i j<c>,i<d>:<mask>,...)`.
+A line without a clean s, or a character received, sets the taps back.
+Use 10,000 or more writes per s: with 1000, errors at 1e-4 and below don't
+show and the windows look too wide.
 
 First results (data taps only, before the CLK IDELAY; `l8 q1 k1 u1`): at
 70 MHz tap 0 had 6.1e-3 bad writes, tap 5 8.4e-2, more taps worse; at
