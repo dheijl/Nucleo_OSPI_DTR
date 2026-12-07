@@ -31,6 +31,10 @@
 //            even, 0..196 (default 196; w0 = off), see need_warmup
 //   e<n>     what to write: e0 = the fox text (default), e1 = echo the bytes
 //            just read, so random test data also exercises the write path
+//   u<n>     how the data phase uses the OCTOSPI FIFO: u0 = HAL_OSPI_Transmit
+//            / HAL_OSPI_Receive, a byte at a time (default: slower than the
+//            bus, so CLK stalls between data cycles), u1 = 32-bit accesses
+//            (ospi_transmit / ospi_receive: CLK mostly runs continuously)
 //   t        do one transaction now, without waiting for DRQ (scope checks)
 //   ?        print the current settings
 //
@@ -45,6 +49,24 @@
 //            gets the same data for the same seed and length
 //   v<n>     v1: after each loopback error also print the bytes read, the
 //            bytes written and those of a second read (hex), v0 = off
+//   m<n>     what r<n> runs: m0 = loopback (above, default), m1 = PRBS
+//            read only, m2 = PRBS write only (see "PRBS tests" below),
+//            m3 = loopback with the PRBS data of m1/m2 (the same bytes per
+//            transfer, but loop opcodes: no address phase)
+//   c<n>     calibrate the delay block: for y1..y128 at the current k, n
+//            PRBS reads (default 1000), then set y to the middle of the
+//            longest run of error-free y values (see calibrate)
+//
+// PRBS tests (Au opcodes 0xA_/0xB_/0xC_ + lines, see the Au's README): the
+// seed of each transfer goes to the Au in a 32-bit SDR address phase on
+// IO0, and both sides generate the same data from it (prbs_fill), so a
+// transfer goes in one direction only:
+//   m1  PRBS read: the Au sends, the Nucleo compares. Errors are READ, or
+//       SEED if the Au's status shows it got another seed.
+//   m2  PRBS write: the Nucleo sends, the Au compares; the Nucleo then
+//       reads the Au's status. Errors are WRITE, SEED (the Au got another
+//       seed: address phase or opcode), or STATUS (no two status reads
+//       agreed, so the result is unknown).
 //
 // There is no sample shift (s<n> in Nucleo_OSPI): RM0468 requires SSHIFT = 0
 // with DTR data; the OCTOSPI then samples half a cycle after the edge the Au
@@ -123,12 +145,17 @@ constexpr uint32_t START_CLK_MHZ = 10;
 // up to the SDR limit (Table 76).
 constexpr uint32_t MAX_CLK_MHZ = 140;
 
-// Transaction format: 8-bit SDR instruction on 1 line, no address, dummy
-// cycles only before read data, DTR data on `lines` lines. The opcode gives
-// the width (made-up opcodes, different from Nucleo_OSPI's SDR ones):
+// Transaction format: 8-bit SDR instruction on 1 line, no address (except
+// the PRBS opcodes: a 32-bit SDR seed on 1 line), dummy cycles only before
+// read data, DTR data on `lines` lines. The opcode gives the width (made-up
+// opcodes, different from Nucleo_OSPI's SDR ones):
 //                    1 line  4 lines  8 lines
 // write (-> Au)       0x0E    0x3E     0x8E
 // read  (Au ->)       0x0D    0x6D     0x8D  (see write_op/read_op)
+// loop write/read     normal opcode + 0x10
+// PRBS write          0xA1    0xA4     0xA8  (+ seed)
+// PRBS read           0xB1    0xB4     0xB8  (+ seed)
+// status read         0xC1    0xC4     0xC8
 constexpr uint32_t START_LINES = 1;
 constexpr uint32_t START_DUMMY = 8; // = DUMMY in the Au's alchitry_top.sv
 
@@ -166,10 +193,13 @@ static uint8_t txbuf[260];
 static uint8_t rxbuf[260];
 static uint8_t rxbuf2[260]; // loopback: second read after an error
 
-// loopback test settings (n, z, v)
+// loopback test settings (n, z, v, m)
 static uint32_t loop_len = 256;
 static uint32_t loop_seed = 1;
 static bool loop_dump = false;
+enum LoopMode : uint32_t { MODE_LOOP = 0, MODE_PRBS_READ = 1, MODE_PRBS_WRITE = 2, MODE_LOOP_PRBS = 3 };
+static uint32_t loop_mode = MODE_LOOP;
+static const char* const mode_names[] = { "loop", "PRBS read", "PRBS write", "loop with PRBS data" };
 
 // The first transfer after a setup (f, l, d, q, k, y, w) has different read
 // latency with the delay block on (seen from 75 MHz up, and at 10 MHz with
@@ -182,18 +212,132 @@ static bool need_warmup = true;
 static uint32_t warmup_bytes = 196; // w<n>
 // e<n>: write back what was read instead of the fox text
 static bool echo_mode = false;
+// u<n>: how the data phase uses the OCTOSPI FIFO: u0 = HAL_OSPI_Transmit /
+// HAL_OSPI_Receive (one byte per access, with a timeout check per byte),
+// u1 = 32-bit accesses (see ospi_transmit / ospi_receive)
+static bool fast_fill = false;
 
 static void init_pins();
-static bool set_clk(uint32_t mhz);
+static bool set_clk(uint32_t mhz, bool quiet = false);
 static bool ospi_init();
 static bool dlyb_init();
-static bool ospi_cmd(uint8_t op, uint32_t ndummy, uint32_t nbytes, bool dqs);
+static bool ospi_cmd(uint8_t op, uint32_t ndummy, uint32_t nbytes, bool dqs,
+                     bool has_addr = false, uint32_t addr = 0);
 static void transaction();
 static void print_settings();
 static bool wait_sdata();
 static bool poll_commands();
 static void loop_run(uint32_t count);
+static void calibrate(uint32_t per_y);
+static bool prbs_selftest();
 static void print_hex(uint8_t x);
+static void print_hex32(uint32_t x);
+
+// Data phase of a write command (after ospi_cmd): sends the command's
+// length (DLR + 1) bytes from data.
+// An indirect write with an address starts with the first write to DR, and
+// when the FIFO runs empty the OCTOSPI stops CLK until the software writes
+// more (RM0468 25.4.8 / 25.4.13). HAL_OSPI_Transmit writes one byte at a
+// time, slower than the bus sends them, so CLK stalls during the data phase.
+// u1 writes 32-bit words while the FIFO has room for 4 bytes (FTHRES = 4),
+// then the last 0..3 bytes one at a time, the same sequence as the HAL
+// otherwise (FMODE indirect write, wait for TC, clear it, state READY).
+static bool ospi_transmit(const uint8_t* data)
+{
+  if (!fast_fill) {
+    return HAL_OSPI_Transmit(&hospi, const_cast<uint8_t*>(data), OSPI_TIMEOUT_MS) == HAL_OK;
+  }
+  if (hospi.State != HAL_OSPI_STATE_CMD_CFG) {
+    return false;
+  }
+  OCTOSPI_TypeDef* o = hospi.Instance;
+  uint32_t n = o->DLR + 1;
+  MODIFY_REG(o->CR, OCTOSPI_CR_FMODE, 0U); // FMODE 00 = indirect write
+  uint32_t t0 = millis();
+  uint32_t k = 0;
+  while (k < n) {
+    if (!(o->SR & OCTOSPI_SR_FTF)) {
+      if (millis() - t0 > OSPI_TIMEOUT_MS) {
+        hospi.ErrorCode = HAL_OSPI_ERROR_TIMEOUT;
+        return false;
+      }
+      continue;
+    }
+    if (n - k >= 4) {
+      uint32_t w;
+      memcpy(&w, data + k, 4); // little-endian: byte k goes out first
+      *(__IO uint32_t*)&o->DR = w;
+      k += 4;
+    }
+    else {
+      *(__IO uint8_t*)&o->DR = data[k];
+      k++;
+    }
+  }
+  while (!(o->SR & OCTOSPI_SR_TCF)) {
+    if (millis() - t0 > OSPI_TIMEOUT_MS) {
+      hospi.ErrorCode = HAL_OSPI_ERROR_TIMEOUT;
+      return false;
+    }
+  }
+  o->FCR = OCTOSPI_FCR_CTCF;
+  hospi.State = HAL_OSPI_STATE_READY;
+  return true;
+}
+
+// Data phase of a read command (after ospi_cmd): receives the command's
+// length (DLR + 1) bytes into data. As for writes: when the FIFO is full
+// the OCTOSPI stops CLK until the software reads, and HAL_OSPI_Receive
+// reads one byte at a time, so after the first 32 bytes (the FIFO) CLK
+// stalls during the data phase. u1 reads 32-bit words while the FIFO holds
+// at least 4 bytes, then the last 0..3 bytes one at a time; otherwise the
+// same sequence as the HAL (FMODE indirect read, start by rewriting AR or
+// IR, wait for TC, clear it, state READY).
+static bool ospi_receive(uint8_t* data)
+{
+  if (!fast_fill) {
+    return HAL_OSPI_Receive(&hospi, data, OSPI_TIMEOUT_MS) == HAL_OK;
+  }
+  if (hospi.State != HAL_OSPI_STATE_CMD_CFG) {
+    return false;
+  }
+  OCTOSPI_TypeDef* o = hospi.Instance;
+  uint32_t n = o->DLR + 1;
+  uint32_t ar = o->AR, ir = o->IR;
+  MODIFY_REG(o->CR, OCTOSPI_CR_FMODE, OCTOSPI_CR_FMODE_0); // 01 = indirect read
+  if (o->CCR & OCTOSPI_CCR_ADMODE) {
+    o->AR = ar; // starts the transfer
+  }
+  else {
+    o->IR = ir;
+  }
+  uint32_t t0 = millis();
+  uint32_t k = 0;
+  while (k < n) {
+    uint32_t sr = o->SR;
+    if (n - k >= 4 && (sr & OCTOSPI_SR_FTF)) {
+      uint32_t w = *(__IO uint32_t*)&o->DR;
+      memcpy(data + k, &w, 4); // little-endian: the first byte received is byte k
+      k += 4;
+    }
+    else if (n - k < 4 && (sr & (OCTOSPI_SR_FTF | OCTOSPI_SR_TCF))) {
+      data[k++] = *(__IO uint8_t*)&o->DR;
+    }
+    else if (millis() - t0 > OSPI_TIMEOUT_MS) {
+      hospi.ErrorCode = HAL_OSPI_ERROR_TIMEOUT;
+      return false;
+    }
+  }
+  while (!(o->SR & OCTOSPI_SR_TCF)) {
+    if (millis() - t0 > OSPI_TIMEOUT_MS) {
+      hospi.ErrorCode = HAL_OSPI_ERROR_TIMEOUT;
+      return false;
+    }
+  }
+  o->FCR = OCTOSPI_FCR_CTCF;
+  hospi.State = HAL_OSPI_STATE_READY;
+  return true;
+}
 
 void setup()
 {
@@ -203,6 +347,10 @@ void setup()
   pinMode(LED_RED, OUTPUT);
   pinMode(PIN_AU_DRQ, INPUT_PULLDOWN); // idle (waiting) when the Au is not connected
   Serial.println("Nucleo_OSPI_DTR: AU on OCTOSPI1, OCTOSPIM port 1, DTR data");
+  if (!prbs_selftest()) {
+    Serial.println("PRBS table self-test failed");
+    digitalWrite(LED_RED, HIGH);
+  }
   init_pins();
   if (!set_clk(START_CLK_MHZ)) {
     Serial.println("OCTOSPI setup failed");
@@ -225,7 +373,7 @@ static void transaction()
   if (need_warmup && warmup_bytes) {
     // throwaway read (see need_warmup); the Au just returns its buffer
     if (!(ospi_cmd(read_op(), dummy, warmup_bytes, use_dqs)
-          && HAL_OSPI_Receive(&hospi, rxbuf, OSPI_TIMEOUT_MS) == HAL_OK)) {
+          && ospi_receive(rxbuf))) {
       HAL_OSPI_Abort(&hospi);
     }
   }
@@ -235,13 +383,13 @@ static void transaction()
   memset(rxbuf, 0, sizeof(rxbuf));
   auto st = micros();
   bool ok = ospi_cmd(read_op(), dummy, count, use_dqs)
-    && HAL_OSPI_Receive(&hospi, rxbuf, OSPI_TIMEOUT_MS) == HAL_OK;
+    && ospi_receive(rxbuf);
   if (ok && echo_mode) {
     memcpy(txbuf, rxbuf, count); // the padding after it stays 0xFF
   }
   ok = ok
     && ospi_cmd(write_op(), 0, count + write_pad(), false)
-    && HAL_OSPI_Transmit(&hospi, txbuf, OSPI_TIMEOUT_MS) == HAL_OK;
+    && ospi_transmit(txbuf);
   auto et = micros();
   digitalToggle(LED_GREEN);
   if (!ok) {
@@ -279,14 +427,14 @@ static bool loop_write(uint8_t* data, uint32_t n)
 {
   // data must have write_pad() bytes of 0xFF after n
   return ospi_cmd(write_op() + 0x10, 0, n + write_pad(), false)
-    && HAL_OSPI_Transmit(&hospi, data, OSPI_TIMEOUT_MS) == HAL_OK;
+    && ospi_transmit(data);
 }
 
 static bool loop_read(uint8_t* data, uint32_t n)
 {
   memset(data, 0, n);
   return ospi_cmd(read_op() + 0x10, dummy, n, use_dqs)
-    && HAL_OSPI_Receive(&hospi, data, OSPI_TIMEOUT_MS) == HAL_OK;
+    && ospi_receive(data);
 }
 
 static uint32_t mix32(uint32_t x)
@@ -363,33 +511,305 @@ static void loop_report(uint32_t i, const char* kind, const uint8_t* got, const 
   Serial.println();
 }
 
-// Run `count` loopback transfers (0 = until a character arrives). Output:
-//   LOOP: <count> transfers of <n> bytes, seed <seed>, <lines> line(s)
-//   ERR ...        per bad transfer, see loop_report; kind is
-//                    READ   the first read was wrong, a second read was right
+static void report_xfer(uint32_t i)
+{
+  Serial.println("ERR " + String(i) + " XFER: HAL error 0x" + String(HAL_OSPI_GetError(&hospi), HEX));
+  HAL_OSPI_Abort(&hospi);
+}
+
+// throwaway read after a setup (see need_warmup)
+static void warmup()
+{
+  if (need_warmup && warmup_bytes) {
+    if (!(ospi_cmd(read_op() + 0x10, dummy, warmup_bytes, use_dqs)
+          && ospi_receive(rxbuf))) {
+      HAL_OSPI_Abort(&hospi);
+    }
+  }
+  need_warmup = false;
+}
+
+// One loopback transfer (m0): loop write, loop read, compare; on a mismatch
+// a second read tells READ / WRITE / READ2 apart (see loop_run). Returns the
+// error kind, nullptr if the transfer was good.
+static void prbs_fill(uint32_t seed, uint8_t* p, uint32_t n);
+static uint32_t xfer_seed(uint32_t i);
+
+static const char* xfer_loop(uint32_t i, uint32_t n)
+{
+  if (loop_mode == MODE_LOOP_PRBS) {
+    prbs_fill(xfer_seed(i), txbuf, n); // the bytes m2 would send
+  }
+  else {
+    loop_data(i, txbuf, n);
+  }
+  if (!(loop_write(txbuf, n) && loop_read(rxbuf, n))) {
+    report_xfer(i);
+    return "XFER";
+  }
+  if (memcmp(rxbuf, txbuf, n) == 0) {
+    return nullptr;
+  }
+  bool ok2 = loop_read(rxbuf2, n);
+  if (!ok2) {
+    HAL_OSPI_Abort(&hospi);
+  }
+  const char* kind;
+  if (ok2 && memcmp(rxbuf2, txbuf, n) == 0) {
+    kind = "READ";
+  }
+  else if (ok2 && memcmp(rxbuf2, rxbuf, n) == 0) {
+    kind = "WRITE";
+  }
+  else {
+    kind = "READ2";
+  }
+  loop_report(i, kind, rxbuf, txbuf, n);
+  if (loop_dump) {
+    print_bytes("GOT: ", rxbuf, n);
+    print_bytes("WANT: ", txbuf, n);
+    print_bytes("AGAIN: ", rxbuf2, n);
+  }
+  return kind;
+}
+
+// ------------------------------------------------------------- PRBS tests
+// The Au's PRBS data (its README, "PRBS"): a 32-bit Galois LFSR, mask
+// 0x80200003, seed 0 = 0xFFFFFFFF; each byte is the low byte of the state,
+// then the state advances 8 steps. 8 steps of a right-shifting Galois LFSR
+// = (s >> 8) ^ (8 steps of the low byte alone), hence the table.
+constexpr uint32_t PRBS_TAPS = 0x80200003;
+static uint32_t prbs_tab[256];
+
+static uint32_t prbs_step8_slow(uint32_t s)
+{
+  for (int k = 0; k < 8; k++) {
+    s = (s >> 1) ^ ((s & 1) ? PRBS_TAPS : 0);
+  }
+  return s;
+}
+
+// builds the table, then checks it against the bit-by-bit definition
+static bool prbs_selftest()
+{
+  for (uint32_t v = 0; v < 256; v++) {
+    prbs_tab[v] = prbs_step8_slow(v);
+  }
+  uint32_t a = 0x12345678, b = a;
+  for (int k = 0; k < 4096; k++) {
+    a = prbs_step8_slow(a);
+    b = (b >> 8) ^ prbs_tab[b & 0xFF];
+    if (a != b) {
+      return false;
+    }
+  }
+  return true;
+}
+
+static void prbs_fill(uint32_t seed, uint8_t* p, uint32_t n)
+{
+  uint32_t s = seed ? seed : 0xFFFFFFFF;
+  for (uint32_t k = 0; k < n; k++) {
+    p[k] = s;
+    s = (s >> 8) ^ prbs_tab[s & 0xFF];
+  }
+}
+
+// The seed of transfer i (the Au maps 0 like prbs_fill). Always even: in
+// octal DTR the OCTOSPI clears address bit 0 (RM0468 25.4.8: "the given
+// starting address ... must be even"; on hardware also with DQS on), so an
+// odd seed reached the Au as seed - 1.
+static uint32_t xfer_seed(uint32_t i)
+{
+  return mix32(loop_seed * 0x9E3779B9U + i) & ~1U;
+}
+
+static uint8_t prbs_write_op() { return 0xA0 | lines; }
+static uint8_t prbs_read_op() { return 0xB0 | lines; }
+static uint8_t status_op() { return 0xC0 | lines; }
+
+// The Au's status bytes (its README, "Status read")
+constexpr uint32_t STATUS_LEN = 20;
+struct AuStatus {
+  uint32_t seed;   // of the last PRBS read or write
+  uint32_t cnt;    // last PRBS write: bytes checked
+  uint32_t bad;    //   bad bytes
+  uint32_t first;  //   first bad byte, 0xFFFF = none
+  uint8_t bits;    //   bad bits
+  uint32_t xfers;  // PRBS writes so far
+  uint32_t badx;   //   with a bad byte
+};
+
+static uint32_t be32(const uint8_t* p) { return (uint32_t)p[0] << 24 | p[1] << 16 | p[2] << 8 | p[3]; }
+static uint32_t be16(const uint8_t* p) { return p[0] << 8 | p[1]; }
+
+// one status read; false if the transfer failed or the marker is wrong
+static bool status_read_raw(uint8_t* b)
+{
+  memset(b, 0, STATUS_LEN);
+  bool ok = ospi_cmd(status_op(), dummy, STATUS_LEN, use_dqs)
+    && ospi_receive(b);
+  if (!ok) {
+    HAL_OSPI_Abort(&hospi);
+  }
+  return ok && b[11] == 0x5A;
+}
+
+// Read the status (up to 3 tries). With confirm, two reads in a row must
+// return the same bytes: the status travels over the same bus, and a read
+// error in it must not be taken for a write error.
+static bool read_status(AuStatus& st, bool confirm)
+{
+  uint8_t a[STATUS_LEN], b[STATUS_LEN];
+  for (int t = 0; t < 3; t++) {
+    if (!status_read_raw(a)) {
+      continue;
+    }
+    if (confirm && !(status_read_raw(b) && memcmp(a, b, STATUS_LEN) == 0)) {
+      continue;
+    }
+    st.seed = be32(a);
+    st.cnt = be16(a + 4);
+    st.bad = be16(a + 6);
+    st.first = be16(a + 8);
+    st.bits = a[10];
+    st.xfers = be32(a + 12);
+    st.badx = be32(a + 16);
+    return true;
+  }
+  return false;
+}
+
+static void report_seed(uint32_t sent, uint32_t got)
+{
+  Serial.print("SEED: sent ");
+  print_hex32(sent);
+  Serial.print(", the Au got ");
+  print_hex32(got);
+  Serial.println();
+}
+
+// One PRBS read (m1, and calibrate with quiet): the Au sends the PRBS of
+// the transfer's seed, the Nucleo compares. On a mismatch (not quiet) a
+// status read tells whether the Au got the right seed.
+static const char* xfer_prbs_read(uint32_t i, uint32_t n, bool quiet)
+{
+  uint32_t seed = xfer_seed(i);
+  prbs_fill(seed, txbuf, n); // expected
+  memset(rxbuf, 0, n);
+  if (!(ospi_cmd(prbs_read_op(), dummy, n, use_dqs, true, seed)
+        && ospi_receive(rxbuf))) {
+    if (quiet) {
+      HAL_OSPI_Abort(&hospi);
+    }
+    else {
+      report_xfer(i);
+    }
+    return "XFER";
+  }
+  if (memcmp(rxbuf, txbuf, n) == 0) {
+    return nullptr;
+  }
+  if (quiet) {
+    return "READ";
+  }
+  AuStatus st;
+  const char* kind = "READ";
+  bool st_ok = read_status(st, true);
+  if (st_ok && st.seed != seed) {
+    kind = "SEED";
+  }
+  loop_report(i, kind, rxbuf, txbuf, n);
+  if (st_ok && st.seed != seed) {
+    report_seed(seed, st.seed);
+  }
+  if (loop_dump) {
+    print_bytes("GOT: ", rxbuf, n);
+    print_bytes("WANT: ", txbuf, n);
+  }
+  return kind;
+}
+
+// One PRBS write (m2): the Nucleo sends the PRBS of the transfer's seed,
+// the Au compares; then the Au's status says how it went.
+static const char* xfer_prbs_write(uint32_t i, uint32_t n)
+{
+  uint32_t seed = xfer_seed(i);
+  prbs_fill(seed, txbuf, n); // the padding after n stays 0xFF
+  if (!(ospi_cmd(prbs_write_op(), 0, n + write_pad(), false, true, seed)
+        && ospi_transmit(txbuf))) {
+    report_xfer(i);
+    return "XFER";
+  }
+  AuStatus st;
+  if (read_status(st, false) && st.seed == seed && st.cnt == n && st.bad == 0) {
+    return nullptr;
+  }
+  // something looks wrong: only believe a status that reads the same twice
+  if (!read_status(st, true)) {
+    Serial.println("ERR " + String(i) + " STATUS: no two status reads agreed, write result unknown");
+    return "STATUS";
+  }
+  if (st.seed != seed) {
+    Serial.println("ERR " + String(i) + " SEED: the Au checked another seed (address phase or opcode wrong)");
+    report_seed(seed, st.seed);
+    return "SEED";
+  }
+  if (st.cnt == n && st.bad == 0) {
+    return nullptr; // the first status read was wrong, the write was fine
+  }
+  Serial.print("ERR " + String(i) + " WRITE: " + String(st.bad) + " bytes wrong of " + String(st.cnt) + " checked (sent " + String(n) + ")");
+  if (st.first != 0xFFFF) {
+    Serial.print(", byte " + String(st.first) + " want ");
+    print_hex(txbuf[st.first < n ? st.first : 0]);
+  }
+  Serial.print(", bits ");
+  print_hex(st.bits);
+  Serial.println();
+  if (loop_dump) {
+    // what the Au stored (a loop read: may have read errors of its own)
+    bool ok = loop_read(rxbuf2, n);
+    if (!ok) {
+      HAL_OSPI_Abort(&hospi);
+    }
+    print_bytes("GOT: ", rxbuf2, n);
+    print_bytes("WANT: ", txbuf, n);
+  }
+  return "WRITE";
+}
+
+// error kinds per mode, in the order END prints them
+static const char* const kinds_loop[] = { "READ", "WRITE", "READ2", "XFER", nullptr };
+static const char* const kinds_prbs_read[] = { "READ", "SEED", "XFER", nullptr };
+static const char* const kinds_prbs_write[] = { "WRITE", "SEED", "STATUS", "XFER", nullptr };
+static const char* const* const mode_kinds[] = { kinds_loop, kinds_prbs_read, kinds_prbs_write, kinds_loop };
+
+// Run `count` transfers of the mode set with m<n> (0 = until a character
+// arrives). Output:
+//   LOOP: <count> transfers of <n> bytes, seed <seed>, <lines> line(s), mode <mode>
+//   ERR <i> <KIND>: ...  per bad transfer. Kinds:
+//     m0 loop        READ   the first read was wrong, a second read was right
 //                    WRITE  both reads returned the same wrong data: the Au
 //                           stored it wrong, or a read error that repeats
 //                           exactly with the same data (common on hardware:
 //                           a hint, not proof)
 //                    READ2  both reads wrong, differently
-//                    XFER   the OCTOSPI transfer itself failed (HAL error)
-//   GOT:/WANT:/AGAIN: <hex>   with v1, after each ERR line
+//     m1 PRBS read   READ, SEED (see xfer_prbs_read)
+//     m2 PRBS write  WRITE, SEED, STATUS (see xfer_prbs_write)
+//     all            XFER   the OCTOSPI transfer itself failed (HAL error)
+//   SEED: sent <hex>, the Au got <hex>   after a SEED error
+//   GOT:/WANT:[/AGAIN:] <hex>   with v1, after each ERR line
 //   PROG <done> <errors> <ms>  about once a second
-//   END <done> <errors> read <n> write <n> read2 <n> xfer <n> ms <ms>[ stopped]
+//   END <done> <errors> <kind> <n> ... ms <ms>[ stopped]   (the mode's kinds, lower case)
 static void loop_run(uint32_t count)
 {
   const uint32_t n = loop_len;
-  Serial.println("LOOP: " + (count ? String(count) : String("until stopped,")) + " transfers of " + String(n) + " bytes, seed " + String(loop_seed) + ", " + String(lines) + " line(s)");
-  if (need_warmup && warmup_bytes) {
-    // throwaway read (see need_warmup)
-    if (!(ospi_cmd(read_op() + 0x10, dummy, warmup_bytes, use_dqs)
-          && HAL_OSPI_Receive(&hospi, rxbuf, OSPI_TIMEOUT_MS) == HAL_OK)) {
-      HAL_OSPI_Abort(&hospi);
-    }
-  }
-  need_warmup = false;
+  const char* const* kinds = mode_kinds[loop_mode];
+  Serial.println("LOOP: " + (count ? String(count) : String("until stopped,")) + " transfers of " + String(n) + " bytes, seed " + String(loop_seed) + ", " + String(lines) + " line(s), mode " + mode_names[loop_mode]);
+  warmup();
   digitalWrite(LED_RED, LOW);
-  uint32_t errors = 0, n_read = 0, n_write = 0, n_read2 = 0, n_xfer = 0;
+  uint32_t errors = 0;
+  uint32_t per_kind[4] = {};
   uint32_t done = 0;
   bool stopped = false;
   uint32_t t0 = millis();
@@ -403,40 +823,25 @@ static void loop_run(uint32_t count)
       stopped = true;
       break;
     }
-    loop_data(i, txbuf, n);
-    bool ok = loop_write(txbuf, n) && loop_read(rxbuf, n);
-    if (!ok) {
-      Serial.println("ERR " + String(i) + " XFER: HAL error 0x" + String(HAL_OSPI_GetError(&hospi), HEX));
-      HAL_OSPI_Abort(&hospi);
-      n_xfer++;
-      errors++;
-      digitalWrite(LED_RED, HIGH);
+    const char* kind;
+    switch (loop_mode) {
+    case MODE_PRBS_READ:
+      kind = xfer_prbs_read(i, n, false);
+      break;
+    case MODE_PRBS_WRITE:
+      kind = xfer_prbs_write(i, n);
+      break;
+    default:
+      kind = xfer_loop(i, n);
+      break;
     }
-    else if (memcmp(rxbuf, txbuf, n) != 0) {
+    if (kind) {
       errors++;
       digitalWrite(LED_RED, HIGH);
-      bool ok2 = loop_read(rxbuf2, n);
-      if (!ok2) {
-        HAL_OSPI_Abort(&hospi);
-      }
-      const char* kind;
-      if (ok2 && memcmp(rxbuf2, txbuf, n) == 0) {
-        kind = "READ";
-        n_read++;
-      }
-      else if (ok2 && memcmp(rxbuf2, rxbuf, n) == 0) {
-        kind = "WRITE";
-        n_write++;
-      }
-      else {
-        kind = "READ2";
-        n_read2++;
-      }
-      loop_report(i, kind, rxbuf, txbuf, n);
-      if (loop_dump) {
-        print_bytes("GOT: ", rxbuf, n);
-        print_bytes("WANT: ", txbuf, n);
-        print_bytes("AGAIN: ", rxbuf2, n);
+      for (int k = 0; kinds[k]; k++) {
+        if (strcmp(kinds[k], kind) == 0) {
+          per_kind[k]++;
+        }
       }
     }
     done = i + 1;
@@ -447,7 +852,102 @@ static void loop_run(uint32_t count)
       Serial.println("PROG " + String(done) + " " + String(errors) + " " + String(now - t0));
     }
   }
-  Serial.println("END " + String(done) + " " + String(errors) + " read " + String(n_read) + " write " + String(n_write) + " read2 " + String(n_read2) + " xfer " + String(n_xfer) + " ms " + String(millis() - t0) + (stopped ? " stopped" : ""));
+  String end = "END " + String(done) + " " + String(errors);
+  for (int k = 0; kinds[k]; k++) {
+    String name = kinds[k];
+    name.toLowerCase();
+    end += " " + name + " " + String(per_kind[k]);
+  }
+  Serial.println(end + " ms " + String(millis() - t0) + (stopped ? " stopped" : ""));
+}
+
+// Calibrate the delay block for reads: for y1..y128 at the current k, up to
+// per_y PRBS reads of loop_len bytes (a y stops early after 10 bad
+// transfers or a failed transfer), then set y to the middle of the longest
+// run of y values without a bad transfer. Only reads depend on y, and PRBS
+// reads test nothing else. Any character received stops it (y is then
+// left as it was). Output:
+//   CAL: k<k>, y1..y128, <per_y> PRBS reads of <n> bytes per y, ...
+//   CALY <y> <bad> <done>       per y
+//   CAL: clean y<a>..y<b> (<w> values) at k<k>, set y<c>[, note]
+//   CAL: no clean y at k<k>, y stays <y>  |  CAL: stopped, y stays <y>
+//   CAL END
+// followed by the CLK:/Bus:/Loop: settings lines.
+static void calibrate(uint32_t per_y)
+{
+  if (per_y == 0) {
+    per_y = 1000;
+  }
+  const uint32_t n = loop_len;
+  const uint32_t old_y = dly_setting;
+  Serial.println("CAL: k" + String(dly_tap) + ", y1..y128, " + String(per_y) + " PRBS reads of " + String(n) + " bytes per y, " + String(lines) + " line(s), " + String(clk_mhz) + " MHz, DQS " + (use_dqs ? "on" : "off"));
+  static uint32_t bad[129];
+  bool stopped = false;
+  memset(txbuf, 0xff, sizeof(txbuf));
+  uint32_t y;
+  for (y = 1; y <= 128; y++) {
+    if (Serial.available()) {
+      while (Serial.available()) {
+        Serial.read();
+      }
+      stopped = true;
+      break;
+    }
+    dly_setting = y;
+    set_clk(clk_mhz, true); // a full OCTOSPI reset, needed after failed reads
+    need_warmup = true;
+    warmup();
+    uint32_t b = 0, j = 0;
+    while (j < per_y) {
+      const char* kind = xfer_prbs_read(y * per_y + j, n, true);
+      j++;
+      if (kind) {
+        b++;
+        if (b >= 10 || strcmp(kind, "XFER") == 0) {
+          break;
+        }
+      }
+    }
+    bad[y] = b;
+    Serial.println("CALY " + String(y) + " " + String(b) + " " + String(j));
+    digitalToggle(LED_GREEN);
+  }
+  // the longest run of clean y values
+  uint32_t best_a = 0, best_len = 0, run_a = 0;
+  for (uint32_t k = 1; k < y; k++) {
+    if (bad[k] == 0) {
+      if (run_a == 0) {
+        run_a = k;
+      }
+      if (k - run_a + 1 > best_len) {
+        best_len = k - run_a + 1;
+        best_a = run_a;
+      }
+    }
+    else {
+      run_a = 0;
+    }
+  }
+  if (stopped || best_len == 0) {
+    dly_setting = old_y;
+    String why = stopped ? String("stopped") : "no clean y at k" + String(dly_tap);
+    Serial.println("CAL: " + why + ", y stays " + String(old_y));
+  }
+  else {
+    uint32_t best_b = best_a + best_len - 1;
+    dly_setting = (best_a + best_b) / 2;
+    String note;
+    if (best_b == 128) {
+      note = ", the run reaches y128: its real middle may be higher, try k" + String(dly_tap + 1);
+    }
+    else if (best_a == 1) {
+      note = ", the run starts at y1: its real middle may be lower";
+    }
+    Serial.println("CAL: clean y" + String(best_a) + "..y" + String(best_b) + " (" + String(best_len) + " values) at k" + String(dly_tap) + ", set y" + String(dly_setting) + note);
+  }
+  Serial.println("CAL END");
+  set_clk(clk_mhz);
+  need_warmup = true;
 }
 
 // OCTOSPIM port 1 pins as AF, very high speed. The datasheet's OCTOSPI timings
@@ -484,7 +984,7 @@ static void init_pins()
 // Clock OCTOSPI1 from PLL2R = 2 x mhz and (re)start it with prescaler 2.
 // PLL2: HSE 8 MHz (from the ST-LINK) / M 4 = 2 MHz reference, VCO = 2 MHz x N
 // (kept at 400 MHz or more, well inside the wide VCO range), PLL2R = VCO / R.
-static bool set_clk(uint32_t mhz)
+static bool set_clk(uint32_t mhz, bool quiet)
 {
   if (mhz < 2 || mhz > MAX_CLK_MHZ) {
     Serial.println("CLK must be 2.." + String(MAX_CLK_MHZ) + " MHz");
@@ -524,7 +1024,9 @@ static bool set_clk(uint32_t mhz)
   clk_mhz = mhz;
   ok = ospi_init() && ok;
   begun = true;
-  print_settings();
+  if (!quiet) {
+    print_settings();
+  }
   return ok;
 }
 
@@ -587,9 +1089,12 @@ static bool dlyb_init()
   return true;
 }
 
-// Send the command phases (instruction, dummy cycles) of one transaction; the
-// data phase follows with HAL_OSPI_Transmit or HAL_OSPI_Receive.
-static bool ospi_cmd(uint8_t op, uint32_t ndummy, uint32_t nbytes, bool dqs)
+// Send the command phases (instruction, address, dummy cycles) of one
+// transaction; the data phase follows with HAL_OSPI_Transmit or
+// HAL_OSPI_Receive. The address (PRBS opcodes only: the seed) is 32 bits,
+// SDR on IO0 like the instruction.
+static bool ospi_cmd(uint8_t op, uint32_t ndummy, uint32_t nbytes, bool dqs,
+                     bool has_addr, uint32_t addr)
 {
   uint32_t dmode;
   switch (lines) {
@@ -610,7 +1115,15 @@ static bool ospi_cmd(uint8_t op, uint32_t ndummy, uint32_t nbytes, bool dqs)
   c.InstructionMode = HAL_OSPI_INSTRUCTION_1_LINE; // always: the opcode gives the data width
   c.InstructionSize = HAL_OSPI_INSTRUCTION_8_BITS;
   c.InstructionDtrMode = HAL_OSPI_INSTRUCTION_DTR_DISABLE;
-  c.AddressMode = HAL_OSPI_ADDRESS_NONE;
+  if (has_addr) {
+    c.Address = addr;
+    c.AddressMode = HAL_OSPI_ADDRESS_1_LINE;
+    c.AddressSize = HAL_OSPI_ADDRESS_32_BITS;
+    c.AddressDtrMode = HAL_OSPI_ADDRESS_DTR_DISABLE;
+  }
+  else {
+    c.AddressMode = HAL_OSPI_ADDRESS_NONE;
+  }
   c.AlternateBytesMode = HAL_OSPI_ALTERNATE_BYTES_NONE;
   c.DataMode = dmode;
   c.NbData = nbytes;
@@ -633,8 +1146,8 @@ static void print_settings()
   if (dly_setting) {
     dly = "y" + String(dly_setting) + " k" + String(dly_tap) + " (tap " + String(dly_tap) + ", unit " + String(dly_setting - 1) + ", not calibrated)";
   }
-  Serial.println("Bus: " + String(lines) + " line(s) DTR, " + String(dummy) + " dummy cycles, DQS " + (use_dqs ? "on" : "off") + ", delay block " + dly + ", warmup " + String(warmup_bytes) + " bytes, write " + (echo_mode ? "echo" : "fox"));
-  Serial.println("Loop: " + String(loop_len) + " bytes, seed " + String(loop_seed) + ", dump " + (loop_dump ? "on" : "off"));
+  Serial.println("Bus: " + String(lines) + " line(s) DTR, " + String(dummy) + " dummy cycles, DQS " + (use_dqs ? "on" : "off") + ", delay block " + dly + ", warmup " + String(warmup_bytes) + " bytes, write " + (echo_mode ? "echo" : "fox") + ", fill " + (fast_fill ? "32-bit" : "HAL"));
+  Serial.println("Loop: " + String(loop_len) + " bytes, seed " + String(loop_seed) + ", dump " + (loop_dump ? "on" : "off") + ", mode " + mode_names[loop_mode]);
 }
 
 // check commands entered on serial port (see the top of this file);
@@ -711,6 +1224,10 @@ static bool poll_commands()
       echo_mode = v != 0;
       print_settings();
       break;
+    case 'u':
+      fast_fill = v != 0;
+      print_settings();
+      break;
     case 't':
       go = true;
       break;
@@ -734,13 +1251,28 @@ static bool poll_commands()
       loop_dump = v != 0;
       print_settings();
       break;
+    case 'm':
+      if (v <= MODE_LOOP_PRBS) {
+        loop_mode = v;
+        print_settings();
+      }
+      else {
+        Serial.println("mode must be 0 (loop), 1 (PRBS read), 2 (PRBS write) or 3 (loop, PRBS data)");
+      }
+      break;
     }
     if (line[0] != 0 && strchr("fldqkyw", line[0])) {
       need_warmup = true;
     }
-    if (line[0] == 'r') {
+    if (line[0] == 'r' || line[0] == 'c') {
       len = 0;
-      loop_run(v); // after the warmup flag above
+      // after the warmup flag above
+      if (line[0] == 'r') {
+        loop_run(v);
+      }
+      else {
+        calibrate(v);
+      }
       continue;
     }
     len = 0;
@@ -772,4 +1304,11 @@ static void print_hex(uint8_t x)
     Serial.print('0');
   }
   Serial.print(x, HEX);
+}
+
+static void print_hex32(uint32_t x)
+{
+  for (int s = 24; s >= 0; s -= 8) {
+    print_hex(x >> s);
+  }
 }
