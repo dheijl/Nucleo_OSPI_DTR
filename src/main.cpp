@@ -56,6 +56,18 @@
 //   c<n>     calibrate the delay block: for y1..y128 at the current k, n
 //            PRBS reads (default 1000), then set y to the middle of the
 //            longest run of error-free y values (see calibrate)
+//   i<n>[:<hex>]  set the Au's input delay (IDELAY taps on its IO inputs,
+//            0..31, 78 ps each; where it samples writes and instructions)
+//            for all lines, or for the lines in the hex mask (bit n = IOn),
+//            e.g. i12 or i3:81; then print the taps the Au reports. A
+//            larger tap makes the Au sample earlier in each transfer.
+//   j<n>     the same for the Au's CLK input (0..31): samples later (and
+//            the Au's read data goes out later)
+//   cw<n>    calibrate the Au's write sampling: for skew s = data tap - CLK
+//            tap = -31..31, n PRBS writes (default 1000), then set the
+//            middle of the longest run of error-free s (see
+//            calibrate_write). Needs working reads (the results come back
+//            in status reads): c<n> first.
 //
 // PRBS tests (Au opcodes 0xA_/0xB_/0xC_ + lines, see the Au's README): the
 // seed of each transfer goes to the Au in a 32-bit SDR address phase on
@@ -156,6 +168,7 @@ constexpr uint32_t MAX_CLK_MHZ = 140;
 // PRBS write          0xA1    0xA4     0xA8  (+ seed)
 // PRBS read           0xB1    0xB4     0xB8  (+ seed)
 // status read         0xC1    0xC4     0xC8
+// set Au input delay  0xD0 (+ tap and line mask, no data)
 constexpr uint32_t START_LINES = 1;
 constexpr uint32_t START_DUMMY = 8; // = DUMMY in the Au's alchitry_top.sv
 
@@ -229,6 +242,8 @@ static bool wait_sdata();
 static bool poll_commands();
 static void loop_run(uint32_t count);
 static void calibrate(uint32_t per_y);
+static void calibrate_write(uint32_t per_tap);
+static void set_input_delay(const char* arg, bool clk);
 static bool prbs_selftest();
 static void print_hex(uint8_t x);
 static void print_hex32(uint32_t x);
@@ -629,7 +644,9 @@ static uint8_t prbs_read_op() { return 0xB0 | lines; }
 static uint8_t status_op() { return 0xC0 | lines; }
 
 // The Au's status bytes (its README, "Status read")
-constexpr uint32_t STATUS_LEN = 20;
+// 29 bytes, read as 30: octal DTR transfers must have an even length (the
+// Au sends 0xFF after the status)
+constexpr uint32_t STATUS_LEN = 30;
 struct AuStatus {
   uint32_t seed;   // of the last PRBS read or write
   uint32_t cnt;    // last PRBS write: bytes checked
@@ -638,6 +655,8 @@ struct AuStatus {
   uint8_t bits;    //   bad bits
   uint32_t xfers;  // PRBS writes so far
   uint32_t badx;   //   with a bad byte
+  uint8_t taps[8]; // input delay of IO0..IO7 (0xFF: a bitstream without it)
+  uint8_t clk_tap; // CLK input delay (0xFF: a bitstream without it)
 };
 
 static uint32_t be32(const uint8_t* p) { return (uint32_t)p[0] << 24 | p[1] << 16 | p[2] << 8 | p[3]; }
@@ -675,6 +694,8 @@ static bool read_status(AuStatus& st, bool confirm)
     st.bits = a[10];
     st.xfers = be32(a + 12);
     st.badx = be32(a + 16);
+    memcpy(st.taps, a + 20, 8);
+    st.clk_tap = a[28];
     return true;
   }
   return false;
@@ -950,6 +971,192 @@ static void calibrate(uint32_t per_y)
   need_warmup = true;
 }
 
+// Au input delay (opcode 0xD0): the 32-bit SDR address carries the tap in
+// bits 12..8 and the lines in bits 23..16 (bit n = IOn, 0 = all), or with
+// bit 24 set the tap is for the Au's CLK input. Bit 0 is not used: the
+// OCTOSPI clears it in octal DTR (see xfer_seed). The Au loads the taps once
+// NCS is high again. Delaying the data makes the Au sample earlier in each
+// transfer, delaying CLK later (and its read data goes out later too).
+constexpr uint8_t OP_SET_DELAY = 0xD0;
+
+static bool au_set_delay(uint32_t tap, uint8_t mask, bool clk = false)
+{
+  uint32_t addr = (clk ? 1U << 24 : 0) | (uint32_t)mask << 16 | (tap & 31) << 8;
+  bool ok = ospi_cmd(OP_SET_DELAY, 0, 0, false, true, addr);
+  if (!ok) {
+    HAL_OSPI_Abort(&hospi);
+  }
+  return ok;
+}
+
+// Skew s = data tap - CLK tap, -31..31: s >= 0 is data tap s with CLK at 0,
+// s < 0 is CLK tap -s with the data at 0. Larger s = earlier sampling.
+static uint32_t skew_data(int32_t s) { return s > 0 ? s : 0; }
+static uint32_t skew_clk(int32_t s) { return s < 0 ? -s : 0; }
+
+static bool au_set_skew(int32_t s)
+{
+  return au_set_delay(skew_data(s), 0) && au_set_delay(skew_clk(s), 0, true);
+}
+
+static void print_taps(const AuStatus& st)
+{
+  if (st.taps[0] == 0xFF) {
+    Serial.println("Au input delay: the Au's bitstream has no input delay opcode");
+    return;
+  }
+  Serial.print("Au input delay taps IO0..IO7:");
+  for (int k = 0; k < 8; k++) {
+    Serial.print(' ');
+    Serial.print(st.taps[k]);
+  }
+  Serial.print(", CLK: ");
+  Serial.println(st.clk_tap == 0xFF ? String("none (older bitstream)") : String(st.clk_tap));
+}
+
+// i<n>[:<hex mask>] (data lines) or j<n> (CLK)
+static void set_input_delay(const char* arg, bool clk)
+{
+  char* end;
+  uint32_t tap = strtoul(arg, &end, 10);
+  uint32_t mask = 0;
+  if (!clk && *end == ':') {
+    mask = strtoul(end + 1, nullptr, 16);
+  }
+  if (end == arg || tap > 31 || mask > 0xFF) {
+    Serial.println(clk ? "CLK delay must be 0..31 (j<tap>)" : "input delay must be 0..31, optional line mask 1..FF (i<tap>[:<hex>])");
+    return;
+  }
+  if (!au_set_delay(tap, mask, clk)) {
+    Serial.println("input delay: transfer failed");
+    return;
+  }
+  AuStatus st;
+  if (read_status(st, true)) {
+    print_taps(st);
+  }
+  else {
+    Serial.println("input delay set, but no two status reads agreed");
+  }
+}
+
+// Calibrate the Au's write sampling: for skew s = -31..31 (see au_set_skew;
+// all data lines get the same tap), up to per_s PRBS writes of loop_len
+// bytes, then set the middle of the longest run of s values without a bad
+// write. The Au checks each write and counts them (status bytes 12..19); a
+// status read (confirmed) after each 100 writes gives the bad ones, so the
+// writes run back to back. A write the Au didn't count (opcode or seed
+// lost) or a failed transfer is bad too. An s stops early after 10 bad
+// writes. Any character received stops it (the taps are then set back).
+// Output:
+//   CALW: s-31..s31, <per_s> PRBS writes of <n> bytes per s, ...
+//   CALW <s> <bad> <done>       per s (bad 9999: taps or status unreadable)
+//   CALW: clean s<a>..s<b> (<w> values), set s<c> (data tap <d>, CLK tap <k>)[, note]
+//   CALW: no clean s, taps set back  |  CALW: stopped, taps set back
+//   Au input delay taps ...
+//   CALW END
+static void calibrate_write(uint32_t per_s)
+{
+  if (per_s == 0) {
+    per_s = 1000;
+  }
+  const uint32_t n = loop_len;
+  Serial.println("CALW: s-31..s31 (data tap - CLK tap), " + String(per_s) + " PRBS writes of " + String(n) + " bytes per s, " + String(lines) + " line(s), " + String(clk_mhz) + " MHz, fill " + (fast_fill ? "32-bit" : "HAL"));
+  warmup();
+  AuStatus st = {};
+  if (!read_status(st, true) || st.taps[0] > 31 || st.clk_tap > 31) {
+    Serial.println(st.taps[0] == 0xFF || st.clk_tap == 0xFF
+                     ? "CALW: the Au's bitstream has no input/CLK delay opcode"
+                     : "CALW: no two status reads agreed (calibrate the reads first)");
+    Serial.println("CALW END");
+    return;
+  }
+  uint8_t old_taps[8];
+  memcpy(old_taps, st.taps, 8);
+  const uint32_t old_clk = st.clk_tap;
+  static uint32_t bad[63];       // index s + 31
+  bool stopped = false;
+  memset(txbuf, 0xff, sizeof(txbuf)); // the write padding stays 0xFF
+  int32_t sk;
+  for (sk = -31; sk <= 31; sk++) {
+    if (Serial.available()) {
+      while (Serial.available()) {
+        Serial.read();
+      }
+      stopped = true;
+      break;
+    }
+    uint32_t b = 0, done = 0;
+    bool ok = au_set_skew(sk) && read_status(st, true) && st.clk_tap == skew_clk(sk);
+    for (int k = 0; ok && k < 8; k++) {
+      ok = st.taps[k] == skew_data(sk);
+    }
+    if (!ok) {
+      b = 9999;
+    }
+    const uint32_t x0 = st.xfers, b0 = st.badx;
+    uint32_t xfer_err = 0;
+    while (ok && done < per_s && b < 10) {
+      uint32_t chunk = min(per_s - done, (uint32_t)100);
+      for (uint32_t j = 0; j < chunk; j++) {
+        uint32_t seed = xfer_seed((sk + 31) * per_s + done + j);
+        prbs_fill(seed, txbuf, n);
+        if (!(ospi_cmd(prbs_write_op(), 0, n + write_pad(), false, true, seed)
+              && ospi_transmit(txbuf))) {
+          HAL_OSPI_Abort(&hospi);
+          xfer_err++;
+        }
+      }
+      done += chunk;
+      if (!read_status(st, true)) {
+        b = 9999;
+        break;
+      }
+      // bad writes + writes the Au didn't see as PRBS writes + failed
+      // transfers (one may be counted twice: only 0 / not 0 matters)
+      uint32_t seen = st.xfers - x0;
+      b = (st.badx - b0) + (seen < done ? done - seen : 0) + xfer_err;
+    }
+    bad[sk + 31] = b;
+    Serial.println("CALW " + String(sk) + " " + String(b) + " " + String(done));
+    digitalToggle(LED_GREEN);
+  }
+  // the longest run of clean s values
+  int32_t best_a = 0, best_len = 0, run_len = 0;
+  for (int32_t k = -31; k < sk; k++) {
+    run_len = bad[k + 31] == 0 ? run_len + 1 : 0;
+    if (run_len > best_len) {
+      best_len = run_len;
+      best_a = k + 1 - run_len;
+    }
+  }
+  if (stopped || best_len == 0) {
+    // set back, per line as it was
+    for (int k = 0; k < 8; k++) {
+      au_set_delay(old_taps[k], 1 << k);
+    }
+    au_set_delay(old_clk, 0, true);
+    Serial.println(stopped ? "CALW: stopped, taps set back" : "CALW: no clean s, taps set back");
+  }
+  else {
+    int32_t best_b = best_a + best_len - 1;
+    int32_t mid = (best_a + best_b) / 2;  // rounds towards 0
+    au_set_skew(mid);
+    String note;
+    if (best_b == 31) {
+      note = ", the run reaches s31: its real middle may be higher";
+    }
+    else if (best_a == -31) {
+      note = ", the run starts at s-31: its real middle may be lower";
+    }
+    Serial.println("CALW: clean s" + String(best_a) + "..s" + String(best_b) + " (" + String(best_len) + " values), set s" + String(mid) + " (data tap " + String(skew_data(mid)) + ", CLK tap " + String(skew_clk(mid)) + ")" + note);
+  }
+  if (read_status(st, true)) {
+    print_taps(st);
+  }
+  Serial.println("CALW END");
+}
+
 // OCTOSPIM port 1 pins as AF, very high speed. The datasheet's OCTOSPI timings
 // assume the I/O compensation cell is on, so turn that on too (it needs CSI).
 static void init_pins()
@@ -1091,7 +1298,8 @@ static bool dlyb_init()
 
 // Send the command phases (instruction, address, dummy cycles) of one
 // transaction; the data phase follows with HAL_OSPI_Transmit or
-// HAL_OSPI_Receive. The address (PRBS opcodes only: the seed) is 32 bits,
+// HAL_OSPI_Receive. With nbytes = 0 there is no data phase and the
+// transaction is complete when this returns. The address (PRBS opcodes only: the seed) is 32 bits,
 // SDR on IO0 like the instruction.
 static bool ospi_cmd(uint8_t op, uint32_t ndummy, uint32_t nbytes, bool dqs,
                      bool has_addr, uint32_t addr)
@@ -1125,7 +1333,7 @@ static bool ospi_cmd(uint8_t op, uint32_t ndummy, uint32_t nbytes, bool dqs,
     c.AddressMode = HAL_OSPI_ADDRESS_NONE;
   }
   c.AlternateBytesMode = HAL_OSPI_ALTERNATE_BYTES_NONE;
-  c.DataMode = dmode;
+  c.DataMode = nbytes ? dmode : HAL_OSPI_DATA_NONE; // 0: no data phase (0xD0)
   c.NbData = nbytes;
   c.DataDtrMode = HAL_OSPI_DATA_DTR_ENABLE;
   c.DummyCycles = ndummy;
@@ -1228,6 +1436,12 @@ static bool poll_commands()
       fast_fill = v != 0;
       print_settings();
       break;
+    case 'i':
+      set_input_delay(line + 1, false);
+      break;
+    case 'j':
+      set_input_delay(line + 1, true);
+      break;
     case 't':
       go = true;
       break;
@@ -1269,6 +1483,9 @@ static bool poll_commands()
       // after the warmup flag above
       if (line[0] == 'r') {
         loop_run(v);
+      }
+      else if (line[1] == 'w') {
+        calibrate_write(strtoul(line + 2, nullptr, 10));
       }
       else {
         calibrate(v);

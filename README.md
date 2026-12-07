@@ -168,6 +168,9 @@ order; Macronix mode swaps byte pairs in octal DTR).
 | `m<n>`   | what `r<n>` runs: `m0` loopback (default), `m1` PRBS read only, `m2` PRBS write only, `m3` loopback with the PRBS bytes (no address phase) |
 | `u<n>`   | FIFO access in the data phase: `u0` HAL, a byte at a time (default; CLK stalls between data cycles), `u1` 32-bit (CLK runs continuously) |
 | `c<n>`   | calibrate `y` at the current `k` with n PRBS reads per y (default 1000), see below |
+| `i<n>[:<hex>]` | the Au's input delay: IDELAY tap 0..31 (78 ps each) on all its IO inputs, or on the lines in the hex mask (`i3:81` = IO0 and IO7); prints the taps the Au reports |
+| `j<n>`   | the Au's CLK input delay: IDELAY tap 0..31 (the Au samples later, and sends read data later); prints the taps |
+| `cw<n>`  | calibrate the Au's write sampling with n PRBS writes per skew value (default 1000), see below |
 
 There is no `s<n>` any more: DTR needs the sample shift off.
 
@@ -196,13 +199,13 @@ Au as seed - 1.
 - `m1` PRBS read: the Au sends, the Nucleo compares. `READ`, or `SEED` when
   a status read shows the Au got another seed.
 - `m2` PRBS write: the Nucleo sends, the Au compares, then the Nucleo reads
-  the Au's 20 status bytes (bad bytes, first bad byte, bad bits, the seed
+  the Au's status bytes (bad bytes, first bad byte, bad bits, the seed
   it got). A status that isn't clean is only believed if two reads agree.
   `WRITE`, `SEED` (the Au checked another seed: address phase or opcode),
   `STATUS` (no two status reads agreed: result unknown).
 
 **Calibration** (`c<n>`): only reads depend on `y` (the Au samples writes
-with its own fixed IDELAY), so it sweeps `y1`..`y128` at the current `k`
+with its own IDELAY, see `cw<n>`), so it sweeps `y1`..`y128` at the current `k`
 with PRBS reads: n per `y`, a `y` stops early after 10 bad transfers or a
 HAL error. Each `y` gets a full OCTOSPI reset (`set_clk`) and a warmup read.
 Then `y` is set to the middle of the longest run of `y` values without a
@@ -210,6 +213,29 @@ bad transfer (`CALY <y> <bad> <done>` per `y`, then `CAL: clean
 y<a>..y<b> ... set y<c>`). If the run reaches `y128` its real middle may be
 higher: try the next `k`. No clean `y`, or a character received, leaves
 `y` as it was.
+
+**Write calibration** (`cw<n>`, needs the Au design with opcode `0xD0` and
+the CLK IDELAY): the Au samples instructions and write data through
+IDELAYs on its IO inputs and on its CLK input (0..31 taps, 78 ps each;
+power-up data 12, CLK 0). Opcode `0xD0` sets them: address bits 12..8 the
+tap, bits 23..16 the lines (0 = all), bit 24 = CLK; no data phase. A data
+tap makes the Au sample earlier in each transfer, a CLK tap later.
+`cw<n>` sweeps the skew s = data tap - CLK tap from -31 to 31 (s >= 0:
+data tap s, CLK 0; s < 0: data 0, CLK tap -s), checks the taps in the
+status (bytes 20..28), then sends n PRBS writes back to back and reads the
+Au's write counters (status bytes 12..19, two reads that agree) after
+every 100: bad writes, writes the Au didn't count and HAL errors are bad;
+an s stops after 10. Then the middle of the longest clean run is set
+(`CALW <s> <bad> <done>` per s, then `CALW: clean s<a>..s<b> ... set
+s<c> (data tap <d>, CLK tap <k>)`). No clean s, or a character received,
+sets the taps back.
+
+First results (data taps only, before the CLK IDELAY; `l8 q1 k1 u1`): at
+70 MHz tap 0 had 6.1e-3 bad writes, tap 5 8.4e-2, more taps worse; at
+60 MHz taps 0..15 clean. The Au sampled too early, hence the CLK IDELAY.
+Details in the Au's README, "Write calibration". The status reads must work, so
+calibrate the reads (`c<n>`) first. It uses the current `u<n>`; with `u0`
+the writes stall CLK and test little.
 
 ### Transaction format
 
