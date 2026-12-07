@@ -47,6 +47,9 @@
 //   n<n>     bytes per loopback transfer, even, 2..256 (default 256)
 //   z<n>     seed for the loopback data (default 1); transfer i of a run
 //            gets the same data for the same seed and length
+//   o<n>     r<n> repeats transfer n (its data, and its seed in m1/m2)
+//            on every iteration instead of transfers 0, 1, 2, ...; to
+//            test one data pattern that failed; o0 = off (default)
 //   v<n>     v1: after each loopback error also print the bytes read, the
 //            bytes written and those of a second read (hex), v0 = off
 //   m<n>     what r<n> runs: m0 = loopback (above, default), m1 = PRBS
@@ -56,6 +59,15 @@
 //   c<n>     calibrate the delay block: for y1..y128 at the current k, n
 //            PRBS reads (default 1000), then set y to the middle of the
 //            longest run of error-free y values (see calibrate)
+//   cp<n>    the same with crafted data instead of PRBS reads: 12 buffers
+//            (crosstalk, isolated pulses, PRBS7 per line, switching, long
+//            runs), stored with loop writes, n reads per y (default 1000);
+//            also counts bad reads per IO line (see pattern_fill)
+//   g<L>     cp<n> reads the real bytes +-L around the IO1 crosstalk
+//            failure (seed 1 transfer 4366010 byte 171) in random
+//            surroundings instead; g0 = off (default; see context_fill).
+//            g<before>:<after>[:<k>[:<hex>]]: an uneven context, byte
+//            171+k (signed) inverted, or only the lines in the hex mask
 //   i<n>[:<hex>]  set the Au's input delay (IDELAY taps on its IO inputs,
 //            0..31, 78 ps each; where it samples writes and instructions)
 //            for all lines, or for the lines in the hex mask (bit n = IOn),
@@ -177,6 +189,28 @@ constexpr uint32_t START_DUMMY = 8; // = DUMMY in the Au's alchitry_top.sv
 constexpr uint32_t OSPI_TIMEOUT_MS = 100;
 
 static OSPI_HandleTypeDef hospi;
+
+// Where the last OCTOSPI transfer failed, for report_xfer: the step, the
+// OCTOSPI's SR at that moment (BUSY, FLEVEL, FTF, TCF, TEF), bytes done of
+// the data phase, and ms since the step started.
+struct OspiFail {
+  const char* step;
+  uint32_t sr;
+  uint32_t done;
+  uint32_t len;
+  uint32_t ms;
+};
+static OspiFail ospi_fail = { "", 0, 0, 0, 0 };
+
+static void note_fail(const char* step, uint32_t done, uint32_t len, uint32_t t0)
+{
+  ospi_fail.ms = millis() - t0;
+  ospi_fail.sr = hospi.Instance->SR;
+  ospi_fail.step = step;
+  ospi_fail.done = done;
+  ospi_fail.len = len;
+}
+
 static uint32_t clk_mhz = 0;
 static uint32_t lines = START_LINES;
 static uint32_t dummy = START_DUMMY;
@@ -211,6 +245,13 @@ static uint8_t rxbuf2[260]; // loopback: second read after an error
 // loopback test settings (n, z, v, m)
 static uint32_t loop_len = 256;
 static uint32_t loop_seed = 1;
+static uint32_t loop_only = 0; // o<n>: repeat transfer n, 0 = off
+static bool pat_ctx = false;     // g...: cp<n> reads real context instead of the 12 buffers
+static uint32_t ctx_before = 0;  //   real bytes before byte 171
+static uint32_t ctx_after = 0;   //   and after it
+static bool ctx_ko = false;      //   one context byte inverted:
+static int32_t ctx_ko_at = 0;    //   at 171 + this
+static uint8_t ctx_ko_mask = 0xFF; //  these bits of it (XOR)
 static bool loop_dump = false;
 enum LoopMode : uint32_t { MODE_LOOP = 0, MODE_PRBS_READ = 1, MODE_PRBS_WRITE = 2, MODE_LOOP_PRBS = 3 };
 static uint32_t loop_mode = MODE_LOOP;
@@ -243,7 +284,7 @@ static void print_settings();
 static bool wait_sdata();
 static bool poll_commands();
 static void loop_run(uint32_t count);
-static void calibrate(uint32_t per_y);
+static void calibrate(uint32_t per_y, bool pattern);
 static void calibrate_write(uint32_t per_tap);
 static void set_input_delay(const char* arg, bool clk);
 static bool prbs_selftest();
@@ -262,9 +303,15 @@ static void print_hex32(uint32_t x);
 static bool ospi_transmit(const uint8_t* data)
 {
   if (!fast_fill) {
-    return HAL_OSPI_Transmit(&hospi, const_cast<uint8_t*>(data), OSPI_TIMEOUT_MS) == HAL_OK;
+    uint32_t t0 = millis();
+    if (HAL_OSPI_Transmit(&hospi, const_cast<uint8_t*>(data), OSPI_TIMEOUT_MS) != HAL_OK) {
+      note_fail("write (HAL_OSPI_Transmit)", 0, hospi.Instance->DLR + 1, t0);
+      return false;
+    }
+    return true;
   }
   if (hospi.State != HAL_OSPI_STATE_CMD_CFG) {
+    note_fail("write: state not CMD_CFG", 0, 0, millis());
     return false;
   }
   OCTOSPI_TypeDef* o = hospi.Instance;
@@ -275,6 +322,7 @@ static bool ospi_transmit(const uint8_t* data)
   while (k < n) {
     if (!(o->SR & OCTOSPI_SR_FTF)) {
       if (millis() - t0 > OSPI_TIMEOUT_MS) {
+        note_fail("write: FIFO wait", k, n, t0);
         hospi.ErrorCode = HAL_OSPI_ERROR_TIMEOUT;
         return false;
       }
@@ -293,6 +341,7 @@ static bool ospi_transmit(const uint8_t* data)
   }
   while (!(o->SR & OCTOSPI_SR_TCF)) {
     if (millis() - t0 > OSPI_TIMEOUT_MS) {
+      note_fail("write: TC wait", k, n, t0);
       hospi.ErrorCode = HAL_OSPI_ERROR_TIMEOUT;
       return false;
     }
@@ -313,9 +362,15 @@ static bool ospi_transmit(const uint8_t* data)
 static bool ospi_receive(uint8_t* data)
 {
   if (!fast_fill) {
-    return HAL_OSPI_Receive(&hospi, data, OSPI_TIMEOUT_MS) == HAL_OK;
+    uint32_t t0 = millis();
+    if (HAL_OSPI_Receive(&hospi, data, OSPI_TIMEOUT_MS) != HAL_OK) {
+      note_fail("read (HAL_OSPI_Receive)", 0, hospi.Instance->DLR + 1, t0);
+      return false;
+    }
+    return true;
   }
   if (hospi.State != HAL_OSPI_STATE_CMD_CFG) {
+    note_fail("read: state not CMD_CFG", 0, 0, millis());
     return false;
   }
   OCTOSPI_TypeDef* o = hospi.Instance;
@@ -341,12 +396,14 @@ static bool ospi_receive(uint8_t* data)
       data[k++] = *(__IO uint8_t*)&o->DR;
     }
     else if (millis() - t0 > OSPI_TIMEOUT_MS) {
+      note_fail("read: FIFO wait", k, n, t0);
       hospi.ErrorCode = HAL_OSPI_ERROR_TIMEOUT;
       return false;
     }
   }
   while (!(o->SR & OCTOSPI_SR_TCF)) {
     if (millis() - t0 > OSPI_TIMEOUT_MS) {
+      note_fail("read: TC wait", k, n, t0);
       hospi.ErrorCode = HAL_OSPI_ERROR_TIMEOUT;
       return false;
     }
@@ -465,9 +522,9 @@ static uint32_t mix32(uint32_t x)
 }
 
 // the data of transfer i: xorshift32, seeded from loop_seed and i
-static void loop_data(uint32_t i, uint8_t* p, uint32_t n)
+static void loop_data_seed(uint32_t seed, uint32_t i, uint8_t* p, uint32_t n)
 {
-  uint32_t s = mix32(loop_seed * 0x9E3779B9U + i);
+  uint32_t s = mix32(seed * 0x9E3779B9U + i);
   if (s == 0) {
     s = 1;
   }
@@ -479,6 +536,11 @@ static void loop_data(uint32_t i, uint8_t* p, uint32_t n)
       p[k + b] = s >> (8 * b);
     }
   }
+}
+
+static void loop_data(uint32_t i, uint8_t* p, uint32_t n)
+{
+  loop_data_seed(loop_seed, i, p, n);
 }
 
 static void print_bytes(const char* prefix, const uint8_t* p, uint32_t n)
@@ -530,7 +592,25 @@ static void loop_report(uint32_t i, const char* kind, const uint8_t* got, const 
 
 static void report_xfer(uint32_t i)
 {
-  Serial.println("ERR " + String(i) + " XFER: HAL error 0x" + String(HAL_OSPI_GetError(&hospi), HEX));
+  uint32_t sr_now = hospi.Instance->SR;
+  Serial.print("ERR " + String(i) + " XFER: HAL error 0x" + String(HAL_OSPI_GetError(&hospi), HEX));
+  if (ospi_fail.step[0]) {
+    const uint32_t sr = ospi_fail.sr;
+    Serial.print(" in " + String(ospi_fail.step) + " after " + String(ospi_fail.ms) + " ms, "
+                 + String(ospi_fail.done) + "/" + String(ospi_fail.len) + " bytes, SR ");
+    print_hex32(sr);
+    Serial.print(" (BUSY " + String((sr & OCTOSPI_SR_BUSY) ? 1 : 0)
+                 + " FLEVEL " + String((sr & OCTOSPI_SR_FLEVEL) >> OCTOSPI_SR_FLEVEL_Pos)
+                 + " FTF " + String((sr & OCTOSPI_SR_FTF) ? 1 : 0)
+                 + " TCF " + String((sr & OCTOSPI_SR_TCF) ? 1 : 0)
+                 + " TEF " + String((sr & OCTOSPI_SR_TEF) ? 1 : 0) + "), now ");
+    print_hex32(sr_now);
+  }
+  else {
+    Serial.print(" (step unknown)");
+  }
+  Serial.println();
+  ospi_fail.step = "";
   HAL_OSPI_Abort(&hospi);
 }
 
@@ -636,9 +716,18 @@ static void prbs_fill(uint32_t seed, uint8_t* p, uint32_t n)
 // octal DTR the OCTOSPI clears address bit 0 (RM0468 25.4.8: "the given
 // starting address ... must be even"; on hardware also with DQS on), so an
 // odd seed reached the Au as seed - 1.
+// The seed goes out as the address, and with DEVSIZE 32 an indirect
+// transfer whose address + length passes 0xFFFFFFFF is an invalid access:
+// the OCTOSPI sets TEF and never ends the data phase, so the transfer timed
+// out (seed 1 transfer 1109269, seed 0xFFFFFFCA). Seeds in the top 1 KB
+// get their top bit cleared; all others are unchanged.
 static uint32_t xfer_seed(uint32_t i)
 {
-  return mix32(loop_seed * 0x9E3779B9U + i) & ~1U;
+  uint32_t s = mix32(loop_seed * 0x9E3779B9U + i) & ~1U;
+  if (s > 0xFFFFFFFFU - 1024) {
+    s &= 0x7FFFFFFFU;
+  }
+  return s;
 }
 
 static uint8_t prbs_write_op() { return 0xA0 | lines; }
@@ -828,7 +917,7 @@ static void loop_run(uint32_t count)
 {
   const uint32_t n = loop_len;
   const char* const* kinds = mode_kinds[loop_mode];
-  Serial.println("LOOP: " + (count ? String(count) : String("until stopped,")) + " transfers of " + String(n) + " bytes, seed " + String(loop_seed) + ", " + String(lines) + " line(s), mode " + mode_names[loop_mode]);
+  Serial.println("LOOP: " + (count ? String(count) : String("until stopped,")) + " transfers of " + String(n) + " bytes, seed " + String(loop_seed) + (loop_only ? ", only transfer " + String(loop_only) : String("")) + ", " + String(lines) + " line(s), mode " + mode_names[loop_mode]);
   warmup();
   digitalWrite(LED_RED, LOW);
   uint32_t errors = 0;
@@ -839,6 +928,7 @@ static void loop_run(uint32_t count)
   uint32_t t_prog = t0;
   memset(txbuf, 0xff, sizeof(txbuf)); // the write padding stays 0xFF
   for (uint32_t i = 0; count == 0 || i < count; i++) {
+    const uint32_t x = loop_only ? loop_only : i; // the transfer whose data to use
     if (Serial.available()) {
       while (Serial.available()) {
         Serial.read();
@@ -849,13 +939,13 @@ static void loop_run(uint32_t count)
     const char* kind;
     switch (loop_mode) {
     case MODE_PRBS_READ:
-      kind = xfer_prbs_read(i, n, false);
+      kind = xfer_prbs_read(x, n, false);
       break;
     case MODE_PRBS_WRITE:
-      kind = xfer_prbs_write(i, n);
+      kind = xfer_prbs_write(x, n);
       break;
     default:
-      kind = xfer_loop(i, n);
+      kind = xfer_loop(x, n);
       break;
     }
     if (kind) {
@@ -884,26 +974,247 @@ static void loop_run(uint32_t count)
   Serial.println(end + " ms " + String(millis() - t0) + (stopped ? " stopped" : ""));
 }
 
+// Crafted read-calibration data (cp<n>): worst cases for 8-line reads,
+// which random data hits only about once in a million transfers (found at
+// 80 MHz: IO0 rising next to a low IO1 while six lines fall, "FC 01 DB";
+// an isolated one-transfer low pulse on IO1 at byte 0). Built from 3-byte
+// chunks t0 t1 t2:
+//  - crosstalk, for every victim line v, victim level V and "odd" aggressor
+//    s (one of the 7 other lines, or none): the victim holds V for t0 and
+//    t1 while the rest switch ~V -> V -> ~V and s switches the other way
+//    (V -> ~V -> ~V); at t2 the victim switches too. 8 x 2 x 8 = 128 chunks.
+//  - isolated pulses, for every line v and level P: all lines P, then v
+//    alone ~P for one transfer, then all P again. 8 x 2 = 16 chunks.
+// The Nucleo stores a buffer with a loop write and reads it back, so the
+// Au needs nothing new. Buffers (variants) 0..7: byte 0 is FF with line k
+// low (an isolated pulse right after the FF preamble), byte 1 FF, then 84
+// chunks from chunk 18k on (wrapping), starting at byte 2 for even k and
+// byte 3 for odd k (both byte parities), the rest pseudo-random.
+// Then the generic families used in link and DDR training:
+//  8  PRBS7 per line (x^7 + x^6 + 1, ITU-T O.150): 256 bits per line hold
+//     the 127-bit sequence twice, so every 7-bit history occurs on every
+//     line (ISI); line l starts 16 l bits later, so neighbours are
+//     uncorrelated.
+//  9  the same inverted.
+//  10 simultaneous switching: 00/FF and 55/AA toggling, walking 1s and 0s,
+//     single lines against a quiet bus (byte 0 = 00: all lines fall right
+//     after the preamble).
+//  11 long runs then one transition: 13 transfers at one level, then all
+//     lines, or one line, switch (00 -> FF, FF -> 00, 00 -> line l,
+//     FF -> all but line l).
+constexpr uint32_t PAT_CHUNKS = 144;
+constexpr uint32_t PAT_VARIANTS = 12;
+constexpr uint32_t PAT_LEN = 256;
+
+static void pattern_chunk(uint32_t c, uint8_t* t)
+{
+  if (c < 128) {
+    const uint32_t v = c >> 4;          // victim
+    const uint32_t V = (c >> 3) & 1;    // its level
+    const uint32_t sa = c & 7;          // odd aggressor: line sa, or none if sa == v
+    const uint8_t vb = 1u << v;
+    const uint8_t sb = sa == v ? 0 : 1u << sa;
+    const uint8_t rest = (uint8_t)~(vb | sb);
+    const uint8_t hi = V ? 0xFF : 0x00, lo = (uint8_t)~hi; // V and ~V on all lines
+    t[0] = (lo & rest) | (hi & sb) | (hi & vb);
+    t[1] = (hi & rest) | (lo & sb) | (hi & vb);
+    t[2] = lo;
+  }
+  else {
+    const uint32_t v = (c - 128) >> 1;
+    const uint8_t P = ((c - 128) & 1) ? 0xFF : 0x00;
+    t[0] = P;
+    t[1] = P ^ (uint8_t)(1u << v);
+    t[2] = P;
+  }
+}
+
+// bit i (0..126) of PRBS7, x^7 + x^6 + 1, from all ones
+static uint8_t prbs7_bit(uint32_t i)
+{
+  static uint8_t seq[127];
+  static bool init = false;
+  if (!init) {
+    uint32_t r = 0x7F;
+    for (uint32_t k = 0; k < 127; k++) {
+      const uint32_t b = ((r >> 6) ^ (r >> 5)) & 1;
+      seq[k] = b;
+      r = ((r << 1) | b) & 0x7F;
+    }
+    init = true;
+  }
+  return seq[i % 127];
+}
+
+static void pattern_generic(uint32_t k, uint8_t* p)
+{
+  uint32_t at = 0;
+  auto put = [&](uint8_t b) {
+    if (at < PAT_LEN) {
+      p[at++] = b;
+    }
+  };
+  switch (k) {
+  case 8:
+  case 9:
+    for (uint32_t i = 0; i < PAT_LEN; i++) {
+      uint8_t b = 0;
+      for (uint32_t l = 0; l < 8; l++) {
+        b |= prbs7_bit(i + 16 * l) << l;
+      }
+      put(k == 9 ? (uint8_t)~b : b);
+    }
+    break;
+  case 10:
+    for (int i = 0; i < 32; i++) { put(0x00); put(0xFF); }
+    for (int i = 0; i < 32; i++) { put(0x55); put(0xAA); }
+    for (int r = 0; r < 4; r++) {
+      for (int l = 0; l < 8; l++) { put(1u << l); }
+    }
+    for (int r = 0; r < 4; r++) {
+      for (int l = 0; l < 8; l++) { put((uint8_t)~(1u << l)); }
+    }
+    for (int r = 0; r < 2; r++) {
+      for (int l = 0; l < 8; l++) { put(0x00); put(1u << l); }
+    }
+    for (int r = 0; r < 2; r++) {
+      for (int l = 0; l < 8; l++) { put(0xFF); put((uint8_t)~(1u << l)); }
+    }
+    break;
+  default: // 11
+    for (int seg = 0; seg < 18; seg++) {
+      uint8_t run, last;
+      if (seg == 0) { run = 0x00; last = 0xFF; }
+      else if (seg == 1) { run = 0xFF; last = 0x00; }
+      else if (seg < 10) { run = 0x00; last = 1u << (seg - 2); }
+      else { run = 0xFF; last = (uint8_t)~(1u << (seg - 10)); }
+      for (int i = 0; i < 13; i++) { put(run); }
+      put(last);
+    }
+    while (at < PAT_LEN) { put(0xFF); }
+    break;
+  }
+}
+
+// g<L> (L > 0) or g<before>:<after>[:<k>[:<hex>]]: instead of the 12 buffers,
+// cp<n> reads 4 buffers that each hold the real bytes 171-before ..
+// 171+after of seed 1 transfer 4366010 at their own place (byte 171 = 01
+// between FC and DB: IO1 read as 1 at y77 every time, y78 1 in 3), with
+// different pseudo-random bytes around them. g<L> = g<L>:<L>; L >= 171 is
+// the whole transfer (as --only). With k (signed), byte 171+k is inverted
+// (all 8 bits; random would keep a needed bit half the time), or with a
+// hex mask only those lines are flipped. Shows which part of the context
+// the failure needs.
+constexpr uint32_t CTX_T = 4366010;
+constexpr uint32_t CTX_BYTE = 171;
+constexpr uint32_t CTX_VARIANTS = 4;
+
+static void context_fill(uint32_t k, uint8_t* p)
+{
+  static uint8_t real[PAT_LEN];
+  loop_data_seed(1, CTX_T, real, PAT_LEN);
+  loop_data_seed(0xBAC60000U + k, 0, p, PAT_LEN); // the surroundings
+  const uint32_t a = ctx_before >= CTX_BYTE ? 0 : CTX_BYTE - ctx_before;
+  const uint32_t b = CTX_BYTE + ctx_after >= PAT_LEN ? PAT_LEN - 1 : CTX_BYTE + ctx_after;
+  memcpy(p + a, real + a, b - a + 1);
+  if (ctx_ko) {
+    const int32_t at = (int32_t)CTX_BYTE + ctx_ko_at;
+    if (at >= 0 && at < (int32_t)PAT_LEN) {
+      p[at] = real[at] ^ ctx_ko_mask;
+    }
+  }
+}
+
+// "bytes 167..175 real (C7 50 81 FC [01] DB FE 0F AB), byte 168 inverted"
+static String context_desc()
+{
+  if (!pat_ctx) {
+    return "off (the 12 buffers)";
+  }
+  static uint8_t real[PAT_LEN];
+  loop_data_seed(1, CTX_T, real, PAT_LEN);
+  const uint32_t a = ctx_before >= CTX_BYTE ? 0 : CTX_BYTE - ctx_before;
+  const uint32_t b = CTX_BYTE + ctx_after >= PAT_LEN ? PAT_LEN - 1 : CTX_BYTE + ctx_after;
+  String d = "bytes " + String(a) + ".." + String(b) + " of seed 1 transfer " + String(CTX_T) + " real";
+  if (b - a <= 16) {
+    d += " (";
+    for (uint32_t q = a; q <= b; q++) {
+      const char* hx = "0123456789ABCDEF";
+      if (q > a) d += " ";
+      if (q == CTX_BYTE) d += "[";
+      d += hx[real[q] >> 4];
+      d += hx[real[q] & 15];
+      if (q == CTX_BYTE) d += "]";
+    }
+    d += ")";
+  }
+  if (ctx_ko) {
+    d += ", byte " + String((int32_t)CTX_BYTE + ctx_ko_at);
+    if (ctx_ko_mask == 0xFF) {
+      d += " inverted";
+    }
+    else {
+      d += " lines";
+      for (uint32_t l = 0; l < 8; l++) {
+        if (ctx_ko_mask >> l & 1) {
+          d += " IO" + String(l);
+        }
+      }
+      d += " flipped";
+    }
+  }
+  return d;
+}
+
+static void pattern_fill(uint32_t k, uint8_t* p)
+{
+  if (pat_ctx) {
+    context_fill(k, p);
+    return;
+  }
+  if (k >= 8) {
+    pattern_generic(k, p);
+    return;
+  }
+  loop_data(0xC0DE0000U + k, p, PAT_LEN); // pseudo-random background
+  p[0] = (uint8_t)~(1u << (k & 7));
+  p[1] = 0xFF;
+  uint32_t at = 2 + (k & 1);
+  for (uint32_t m = 0; m < 84 && at + 3 <= PAT_LEN; m++, at += 3) {
+    pattern_chunk((18 * k + m) % PAT_CHUNKS, p + at);
+  }
+}
+
 // Calibrate the delay block for reads: for y1..y128 at the current k, up to
-// per_y PRBS reads of loop_len bytes (a y stops early after 10 bad
+// per_y reads of loop_len bytes (a y stops early after 10 bad
 // transfers or a failed transfer), then set y to the middle of the longest
-// run of y values without a bad transfer. Only reads depend on y, and PRBS
-// reads test nothing else. Any character received stops it (y is then
-// left as it was). Output:
-//   CAL: k<k>, y1..y128, <per_y> PRBS reads of <n> bytes per y, ...
-//   CALY <y> <bad> <done>       per y
+// run of y values without a bad transfer. Only reads depend on y.
+//  - c<n>: PRBS reads (fresh data per read, tests nothing else).
+//  - cp<n>: reads of the 12 buffers above (pattern_fill), stored once
+//    per y and variant with a loop write (writes don't depend on y, so a
+//    write error would show at every y). 256 bytes, meant for 8 lines.
+//    Also counts the bad reads per IO line.
+// Any character received stops it (y is then left as it was). Output:
+//   CAL: k<k>, y1..y128, <per_y> PRBS|pattern reads of <n> bytes per y, ...
+//   CALY <y> <bad> <done>[ <IO0> .. <IO7>]   per y (cp: bad reads per line)
 //   CAL: clean y<a>..y<b> (<w> values) at k<k>, set y<c>[, note]
 //   CAL: no clean y at k<k>, y stays <y>  |  CAL: stopped, y stays <y>
 //   CAL END
 // followed by the CLK:/Bus:/Loop: settings lines.
-static void calibrate(uint32_t per_y)
+static void calibrate(uint32_t per_y, bool pattern)
 {
   if (per_y == 0) {
     per_y = 1000;
   }
-  const uint32_t n = loop_len;
+  const uint32_t n = pattern ? PAT_LEN : loop_len;
   const uint32_t old_y = dly_setting;
-  Serial.println("CAL: k" + String(dly_tap) + ", y1..y128, " + String(per_y) + " PRBS reads of " + String(n) + " bytes per y, " + String(lines) + " line(s), " + String(clk_mhz) + " MHz, DQS " + (use_dqs ? "on" : "off"));
+  Serial.println("CAL: k" + String(dly_tap) + ", y1..y128, " + String(per_y) + (pattern ? " pattern" : " PRBS") + " reads of " + String(n) + " bytes per y, " + String(lines) + " line(s), " + String(clk_mhz) + " MHz, DQS " + (use_dqs ? "on" : "off"));
+  if (pattern && pat_ctx) {
+    Serial.println("CAL: patterns: " + context_desc() + ", in " + String(CTX_VARIANTS) + " random surroundings");
+  }
+  if (pattern && lines != 8) {
+    Serial.println("CAL: note: the patterns are made for 8 lines");
+  }
   static uint32_t bad[129];
   bool stopped = false;
   memset(txbuf, 0xff, sizeof(txbuf));
@@ -921,18 +1232,63 @@ static void calibrate(uint32_t per_y)
     need_warmup = true;
     warmup();
     uint32_t b = 0, j = 0;
-    while (j < per_y) {
-      const char* kind = xfer_prbs_read(y * per_y + j, n, true);
-      j++;
-      if (kind) {
-        b++;
-        if (b >= 10 || strcmp(kind, "XFER") == 0) {
+    uint32_t per_line[8] = {};
+    if (!pattern) {
+      while (j < per_y) {
+        const char* kind = xfer_prbs_read(y * per_y + j, n, true);
+        j++;
+        if (kind) {
+          b++;
+          if (b >= 10 || strcmp(kind, "XFER") == 0) {
+            break;
+          }
+        }
+      }
+    }
+    else {
+      bool give_up = false;
+      const uint32_t nvar = pat_ctx ? CTX_VARIANTS : PAT_VARIANTS;
+      for (uint32_t k = 0; k < nvar && !give_up; k++) {
+        pattern_fill(k, txbuf); // txbuf[256..] stay 0xFF (write padding)
+        if (!loop_write(txbuf, n)) {
+          report_xfer(y);
+          b++;
           break;
+        }
+        const uint32_t reads = (per_y + nvar - 1) / nvar;
+        for (uint32_t r = 0; r < reads; r++) {
+          j++;
+          if (!loop_read(rxbuf, n)) {
+            report_xfer(y);
+            b++;
+            give_up = true;
+            break;
+          }
+          uint8_t bits = 0;
+          for (uint32_t q = 0; q < n; q++) {
+            bits |= rxbuf[q] ^ txbuf[q];
+          }
+          if (bits) {
+            b++;
+            for (uint32_t l = 0; l < 8; l++) {
+              per_line[l] += (bits >> l) & 1;
+            }
+            if (b >= 10) {
+              give_up = true;
+              break;
+            }
+          }
         }
       }
     }
     bad[y] = b;
-    Serial.println("CALY " + String(y) + " " + String(b) + " " + String(j));
+    String row = "CALY " + String(y) + " " + String(b) + " " + String(j);
+    if (pattern) {
+      for (uint32_t l = 0; l < 8; l++) {
+        row += " " + String(per_line[l]);
+      }
+    }
+    Serial.println(row);
     digitalToggle(LED_GREEN);
   }
   // the longest run of clean y values
@@ -1458,7 +1814,13 @@ static bool ospi_cmd(uint8_t op, uint32_t ndummy, uint32_t nbytes, bool dqs,
   c.DummyCycles = ndummy;
   c.DQSMode = dqs ? HAL_OSPI_DQS_ENABLE : HAL_OSPI_DQS_DISABLE;
   c.SIOOMode = HAL_OSPI_SIOO_INST_EVERY_CMD;
-  return HAL_OSPI_Command(&hospi, &c, OSPI_TIMEOUT_MS) == HAL_OK;
+  ospi_fail.step = ""; // a new transaction: forget an earlier, already handled failure
+  uint32_t t0 = millis();
+  if (HAL_OSPI_Command(&hospi, &c, OSPI_TIMEOUT_MS) != HAL_OK) {
+    note_fail("command", 0, nbytes, t0);
+    return false;
+  }
+  return true;
 }
 
 // print the current CLK rate and bus settings
@@ -1474,7 +1836,7 @@ static void print_settings()
     dly = "y" + String(dly_setting) + " k" + String(dly_tap) + " (tap " + String(dly_tap) + ", unit " + String(dly_setting - 1) + ", not calibrated)";
   }
   Serial.println("Bus: " + String(lines) + " line(s) DTR, " + String(dummy) + " dummy cycles, DQS " + (use_dqs ? "on" : "off") + ", delay block " + dly + ", warmup " + String(warmup_bytes) + " bytes, write " + (echo_mode ? "echo" : "fox") + ", fill " + (fast_fill ? "32-bit" : "HAL"));
-  Serial.println("Loop: " + String(loop_len) + " bytes, seed " + String(loop_seed) + ", dump " + (loop_dump ? "on" : "off") + ", mode " + mode_names[loop_mode]);
+  Serial.println("Loop: " + String(loop_len) + " bytes, seed " + String(loop_seed) + ", only " + String(loop_only) + ", dump " + (loop_dump ? "on" : "off") + ", mode " + mode_names[loop_mode]);
 }
 
 // check commands entered on serial port (see the top of this file);
@@ -1580,6 +1942,33 @@ static bool poll_commands()
       loop_seed = v;
       print_settings();
       break;
+    case 'g': {
+      // g<L> | g<before>:<after>[:<k>]
+      const char* c1 = strchr(line + 1, ':');
+      ctx_ko = false;
+      if (!c1) {
+        pat_ctx = v != 0;
+        ctx_before = ctx_after = v;
+      }
+      else {
+        pat_ctx = true;
+        ctx_before = v;
+        ctx_after = strtoul(c1 + 1, nullptr, 10);
+        const char* c2 = strchr(c1 + 1, ':');
+        if (c2) {
+          ctx_ko = true;
+          ctx_ko_at = strtol(c2 + 1, nullptr, 10);
+          const char* c3 = strchr(c2 + 1, ':');
+          ctx_ko_mask = c3 ? (uint8_t)strtoul(c3 + 1, nullptr, 16) : 0xFF;
+        }
+      }
+      Serial.println("cp context: " + context_desc());
+      break;
+    }
+    case 'o':
+      loop_only = v;
+      print_settings();
+      break;
     case 'v':
       loop_dump = v != 0;
       print_settings();
@@ -1606,8 +1995,11 @@ static bool poll_commands()
       else if (line[1] == 'w') {
         calibrate_write(strtoul(line + 2, nullptr, 10));
       }
+      else if (line[1] == 'p') {
+        calibrate(strtoul(line + 2, nullptr, 10), true);
+      }
       else {
-        calibrate(v);
+        calibrate(v, false);
       }
       continue;
     }

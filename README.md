@@ -164,10 +164,13 @@ order; Macronix mode swaps byte pairs in octal DTR).
 | `r<n>`   | loopback test: n transfers (`r0` until stopped), see below |
 | `n<n>`   | loopback bytes per transfer, even, 2..256 (default 256)  |
 | `z<n>`   | loopback data seed (default 1)                           |
+| `o<n>`   | `r<n>` repeats transfer n (its data, and seed in `m1`/`m2`) on every iteration; `o0` off (default) |
 | `v<n>`   | `v1`: hex of the data after each loopback error          |
 | `m<n>`   | what `r<n>` runs: `m0` loopback (default), `m1` PRBS read only, `m2` PRBS write only, `m3` loopback with the PRBS bytes (no address phase) |
 | `u<n>`   | FIFO access in the data phase: `u0` HAL, a byte at a time (default; CLK stalls between data cycles), `u1` 32-bit (CLK runs continuously) |
 | `c<n>`   | calibrate `y` at the current `k` with n PRBS reads per y (default 1000), see below |
+| `cp<n>`  | the same with 12 crafted buffers (crosstalk, isolated pulses, PRBS7 per line, switching, long runs), stored with loop writes; also counts bad reads per IO line |
+| `g<L>`, `g<b>:<a>[:<k>[:<hex>]]` | `cp<n>` reads the real bytes around the IO1 crosstalk failure (seed 1 transfer 4366010 byte 171) instead: ±L, or b before and a after, byte 171+k inverted or only the lines in the hex mask flipped; `g0` off (default) |
 | `i<n>[:<hex>]` | the Au's input delay: IDELAY tap 0..31 (78 ps each) on all its IO inputs, or on the lines in the hex mask (`i3:81` = IO0 and IO7); prints the taps the Au reports |
 | `j<n>`   | the Au's CLK input delay: IDELAY tap 0..31 (the Au samples later, and sends read data later); prints the taps |
 | `cw<n>`  | calibrate the Au's write sampling per IO line with n PRBS writes per skew value (default 1000), see below |
@@ -180,7 +183,8 @@ pseudo-random data with the Au's loop write (opcode + 0x10: stored, not
 echoed, no DRQ), reads it back with a loop read and compares. On a mismatch
 it reads again: `READ` = second read right, `WRITE` = same wrong data twice
 (stored wrong, or, often, a read error that repeats with the same data), `READ2` = both wrong
-differently, `XFER` = HAL error. Only error lines, a progress line per
+differently, `XFER` = HAL error (with the step that failed, e.g.
+`write: TC wait`, and the OCTOSPI's `SR`). Only error lines, a progress line per
 second (`PROG`) and a summary (`END`) are printed, so it runs at about
 17,800 transfers of 256 bytes per second instead of the ~10 lines per
 second of the serial round trip. Any character received stops a run.
@@ -194,7 +198,10 @@ from it (`prbs_fill`: 32-bit Galois LFSR, mask `0x80200003`, as in the Au's
 README; a table makes it one lookup per byte, checked against the
 bit-by-bit definition at boot). Seeds are always even: in octal DTR the
 OCTOSPI clears address bit 0 (RM0468 25.4.8), so an odd seed reached the
-Au as seed - 1.
+Au as seed - 1. Seeds in the top 1 KB also get their top bit cleared:
+with `DeviceSize = 32` an indirect transfer whose address + length passes
+4 GB is an invalid access (TEF, the data phase never ends), which made
+seed 1 transfer 1109269 (seed `0xFFFFFFCA`) time out in both directions.
 
 - `m1` PRBS read: the Au sends, the Nucleo compares. `READ`, or `SEED` when
   a status read shows the Au got another seed.
@@ -486,6 +493,39 @@ way; the full bus rate would need DMA (MDMA).
 Also found with the PRBS tests: in octal DTR the OCTOSPI clears address
 bit 0 (RM0468 25.4.8: the start address must be even; here also with DQS
 on), so the PRBS seeds are always even.
+
+## Long runs at 80 MHz (2026-12-07)
+
+With `u1` and the Au's write calibration, the 80 MHz setting is
+`-i f80,l8,q1,k1,y81,u1,i0,j17,i2:fe,i4:30`: 20,000,000 loop transfers of
+256 bytes clean. Getting there needed runs of millions of transfers. The
+read window is only `y79..y83`, set by two patterns that random data hits
+about once in a million transfers:
+
+- early edge: IO0 rising next to a low IO1 while six lines fall
+  (`FC 01 DB`, seed 1 transfer 4366010), which fails on every replay at
+  `y77`;
+- late edge: the soft tail of random data (4.5e-6 at `y86`).
+
+A third, the Au's preamble sending the previous read's last bytes, was
+fixed in the Au. `o<n>` (`loop_test.py --only`) replays one transfer, so
+a pattern like that fails, or not, on every try. The `c<n>` calibration
+(PRBS reads, `y64..y88`) misses both edges. Details in the Au README
+("Long runs at 80 MHz").
+
+`cp<n>` tries crafted data instead (`pattern_fill`: 144 three-byte
+crosstalk and pulse chunks in 8 buffers, plus PRBS7 per line, its
+inverse, switching and long-run buffers). It found `y61..y101`: milder
+than random data. With `g...` (`context_fill`) the real bytes around the
+failure showed why: `50 81 FC 01` (three bytes before byte 171) are
+enough, `81 FC 01` are not. Flipping single lines (`g3:0:<k>:<mask>`)
+showed that about 18 specific bits of those three bytes are needed:
+it depends on which wires switch over about 19 ns, likely ringing in the
+shared ground return. That is specific to this setup, and no generic
+pattern set can cover it completely. Details in the Au README ("Pattern
+calibration"). The next idea, not built yet, is harvesting: collect the
+transfers that fail in random runs just outside the PRBS window and
+calibrate by replaying them.
 
 ## Au side
 
