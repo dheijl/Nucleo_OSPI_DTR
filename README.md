@@ -554,6 +554,17 @@ running continuously (`u1`) reads still pass at 80 MHz, writes only up to
 depending on the wiring (1.8e-4 errors per transfer here, stalled clock).
 100-110 MHz passes long runs with friendly data and fails with random data.
 
+**Update 2026-12-08**, with CLK running continuously (`u1`), the Au's write
+sampling calibrated per line (`cw<n>`, `cwh<n>`), reads calibrated on
+harvested transfers (`ch<n>`, all driven by the Au's `autocal.py`), and GND
+wires twisted with CLK, IO3, IO1 and IO4: **80 MHz is clean in both
+directions with margin** (`-i f80,l8,q1,k1,y66,u1,j17,i0:1,i5:2,i18:4,i6:8,i11:10,i8:a0,i21:40`,
+44 clean `y` values, 20,000,000 loop transfers and 5,000,000 writes
+clean). **90 MHz passes the same verification but has no write margin on
+IO0** (`-i f90,l8,q1,k1,y63,u1,j15,i0:1,i4:2,i18:4,i5:8,i10:10,i8:a0,i22:40`;
+IO0's write window is 2 taps). Details: AlchitryAuTests
+`nucleo_ospi_dtr/README.md`, "Second run: IO1 and IO4 twisted with GND".
+
 **1. Use DQS for reads.** Without DQS the H7 samples on its own clock, after
 the round trip CLK out -> device clock-to-out (3-8 ns on the Au) -> wires
 back, while a DTR transfer at 100 MHz lasts 5 ns. The delay block has to
@@ -630,3 +641,9 @@ or may not work depending on the wiring: it passed 2 x 10000 random lines,
 but the loopback test found 1.8e-4 errors per transfer. For another rate, start at
 `y = 10500 / f(MHz) - 54` and sweep. The higher rates need a proper board,
 not other settings.
+
+Since then (2026-12-08, see the update at the top of this section), with
+the write calibration done and GND wires twisted with IO1 and IO4 as well:
+80 MHz is clean with continuous CLK and margin to spare, 90 MHz is clean
+without margin (IO0 writes). Every GND wire twisted with the worst line
+moved the limit up: the ground return limits this setup.
