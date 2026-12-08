@@ -68,6 +68,15 @@
 //            surroundings instead; g0 = off (default; see context_fill).
 //            g<before>:<after>[:<k>[:<hex>]]: an uneven context, byte
 //            171+k (signed) inverted, or only the lines in the hex mask
+//   h<seed>:<i>   harvesting: add transfer i of seed <seed> (its loopback
+//            data, as r<n> in m0) to the harvested list, quietly;
+//            hp<seed>:<i> the same with its PRBS data (m1, m3); hc clears
+//            the list, h or h? prints its size. Up to HARV_MAX transfers.
+//            loop_test.py --save collects transfers that failed in a run,
+//            --hcalibrate uploads them (see "Harvesting" below).
+//   ch<n>    calibrate the delay block like cp<n>, with the harvested
+//            transfers as the buffers: n reads of each per y (default 100),
+//            n<n> bytes each (the length they were harvested with)
 //   i<n>[:<hex>]  set the Au's input delay (IDELAY taps on its IO inputs,
 //            0..31, 78 ps each; where it samples writes and instructions)
 //            for all lines, or for the lines in the hex mask (bit n = IOn),
@@ -252,6 +261,21 @@ static uint32_t ctx_after = 0;   //   and after it
 static bool ctx_ko = false;      //   one context byte inverted:
 static int32_t ctx_ko_at = 0;    //   at 171 + this
 static uint8_t ctx_ko_mask = 0xFF; //  these bits of it (XOR)
+// Harvesting (h..., ch<n>): random data hits the rare failing switching
+// histories only about once in millions of transfers at a good y, but far
+// more often just outside the clean window. A run there finds them; their
+// transfer numbers (the data follows from seed and number) come back in
+// the ERR lines, loop_test.py keeps them and sends them back with h...,
+// and ch<n> calibrates with just those transfers (the Au's README, end of
+// "PRBS tests and a continuously running clock").
+constexpr uint32_t HARV_MAX = 512;
+struct Harvested {
+  uint32_t seed;
+  uint32_t i;
+  bool prbs;       // PRBS data of the transfer (m1, m3), else loopback data (m0)
+};
+static Harvested harv[HARV_MAX];
+static uint32_t harv_count = 0;
 static bool loop_dump = false;
 enum LoopMode : uint32_t { MODE_LOOP = 0, MODE_PRBS_READ = 1, MODE_PRBS_WRITE = 2, MODE_LOOP_PRBS = 3 };
 static uint32_t loop_mode = MODE_LOOP;
@@ -284,7 +308,8 @@ static void print_settings();
 static bool wait_sdata();
 static bool poll_commands();
 static void loop_run(uint32_t count);
-static void calibrate(uint32_t per_y, bool pattern);
+enum CalSource { CAL_PRBS, CAL_PATTERN, CAL_HARVEST }; // c, cp, ch
+static void calibrate(uint32_t per_y, CalSource src);
 static void calibrate_write(uint32_t per_tap);
 static void set_input_delay(const char* arg, bool clk);
 static bool prbs_selftest();
@@ -721,13 +746,58 @@ static void prbs_fill(uint32_t seed, uint8_t* p, uint32_t n)
 // the OCTOSPI sets TEF and never ends the data phase, so the transfer timed
 // out (seed 1 transfer 1109269, seed 0xFFFFFFCA). Seeds in the top 1 KB
 // get their top bit cleared; all others are unchanged.
-static uint32_t xfer_seed(uint32_t i)
+static uint32_t xfer_seed_of(uint32_t seed, uint32_t i)
 {
-  uint32_t s = mix32(loop_seed * 0x9E3779B9U + i) & ~1U;
+  uint32_t s = mix32(seed * 0x9E3779B9U + i) & ~1U;
   if (s > 0xFFFFFFFFU - 1024) {
     s &= 0x7FFFFFFFU;
   }
   return s;
+}
+
+static uint32_t xfer_seed(uint32_t i)
+{
+  return xfer_seed_of(loop_seed, i);
+}
+
+// the data of harvested transfer k: what it sent when it failed
+static void harvest_fill(uint32_t k, uint8_t* p, uint32_t n)
+{
+  const Harvested& h = harv[k];
+  if (h.prbs) {
+    prbs_fill(xfer_seed_of(h.seed, h.i), p, n);
+  }
+  else {
+    loop_data_seed(h.seed, h.i, p, n);
+  }
+}
+
+// h<seed>:<i> | hp<seed>:<i> | hc | h | h?  (see the top of this file)
+static void harvest_cmd(const char* a)
+{
+  if (a[0] == 0 || a[0] == '?') {
+    Serial.println("harvest: " + String(harv_count) + " transfers");
+    return;
+  }
+  if (a[0] == 'c') {
+    harv_count = 0;
+    Serial.println("harvest: " + String(harv_count) + " transfers");
+    return;
+  }
+  const bool prbs = a[0] == 'p';
+  if (prbs) {
+    a++;
+  }
+  const char* colon = strchr(a, ':');
+  if (!colon || !isdigit((unsigned char)a[0]) || !isdigit((unsigned char)colon[1])) {
+    Serial.println("harvest: must be h<seed>:<i>, hp<seed>:<i>, hc or h?");
+    return;
+  }
+  if (harv_count >= HARV_MAX) {
+    Serial.println("harvest: list full (" + String(HARV_MAX) + " transfers)");
+    return;
+  }
+  harv[harv_count++] = { (uint32_t)strtoul(a, nullptr, 10), (uint32_t)strtoul(colon + 1, nullptr, 10), prbs };
 }
 
 static uint8_t prbs_write_op() { return 0xA0 | lines; }
@@ -1194,25 +1264,40 @@ static void pattern_fill(uint32_t k, uint8_t* p)
 //    per y and variant with a loop write (writes don't depend on y, so a
 //    write error would show at every y). 256 bytes, meant for 8 lines.
 //    Also counts the bad reads per IO line.
+//  - ch<n>: the same with the harvested transfers (harvest_fill) as the
+//    buffers, loop_len bytes each, per_y reads of each of them per y.
 // Any character received stops it (y is then left as it was). Output:
 //   CAL: k<k>, y1..y128, <per_y> PRBS|pattern reads of <n> bytes per y, ...
-//   CALY <y> <bad> <done>[ <IO0> .. <IO7>]   per y (cp: bad reads per line)
+//   CAL: k<k>, y1..y128, <per_y> reads of each of <h> harvested transfers ...
+//   CALY <y> <bad> <done>[ <IO0> .. <IO7>]   per y (cp, ch: bad reads per line)
 //   CAL: clean y<a>..y<b> (<w> values) at k<k>, set y<c>[, note]
 //   CAL: no clean y at k<k>, y stays <y>  |  CAL: stopped, y stays <y>
+//   CAL: no harvested transfers (h<seed>:<i>), y stays <y>
 //   CAL END
 // followed by the CLK:/Bus:/Loop: settings lines.
-static void calibrate(uint32_t per_y, bool pattern)
+static void calibrate(uint32_t per_y, CalSource src)
 {
+  const bool pattern = src != CAL_PRBS; // stored buffers, loop reads
   if (per_y == 0) {
-    per_y = 1000;
+    per_y = src == CAL_HARVEST ? 100 : 1000;
   }
-  const uint32_t n = pattern ? PAT_LEN : loop_len;
+  const uint32_t n = src == CAL_PATTERN ? PAT_LEN : loop_len;
   const uint32_t old_y = dly_setting;
-  Serial.println("CAL: k" + String(dly_tap) + ", y1..y128, " + String(per_y) + (pattern ? " pattern" : " PRBS") + " reads of " + String(n) + " bytes per y, " + String(lines) + " line(s), " + String(clk_mhz) + " MHz, DQS " + (use_dqs ? "on" : "off"));
-  if (pattern && pat_ctx) {
+  if (src == CAL_HARVEST && harv_count == 0) {
+    Serial.println("CAL: no harvested transfers (h<seed>:<i>), y stays " + String(old_y));
+    Serial.println("CAL END");
+    return;
+  }
+  if (src == CAL_HARVEST) {
+    Serial.println("CAL: k" + String(dly_tap) + ", y1..y128, " + String(per_y) + " reads of each of " + String(harv_count) + " harvested transfers of " + String(n) + " bytes per y, " + String(lines) + " line(s), " + String(clk_mhz) + " MHz, DQS " + (use_dqs ? "on" : "off"));
+  }
+  else {
+    Serial.println("CAL: k" + String(dly_tap) + ", y1..y128, " + String(per_y) + (pattern ? " pattern" : " PRBS") + " reads of " + String(n) + " bytes per y, " + String(lines) + " line(s), " + String(clk_mhz) + " MHz, DQS " + (use_dqs ? "on" : "off"));
+  }
+  if (src == CAL_PATTERN && pat_ctx) {
     Serial.println("CAL: patterns: " + context_desc() + ", in " + String(CTX_VARIANTS) + " random surroundings");
   }
-  if (pattern && lines != 8) {
+  if (src == CAL_PATTERN && lines != 8) {
     Serial.println("CAL: note: the patterns are made for 8 lines");
   }
   static uint32_t bad[129];
@@ -1247,15 +1332,22 @@ static void calibrate(uint32_t per_y, bool pattern)
     }
     else {
       bool give_up = false;
-      const uint32_t nvar = pat_ctx ? CTX_VARIANTS : PAT_VARIANTS;
+      const uint32_t nvar = src == CAL_HARVEST ? harv_count : pat_ctx ? CTX_VARIANTS : PAT_VARIANTS;
       for (uint32_t k = 0; k < nvar && !give_up; k++) {
-        pattern_fill(k, txbuf); // txbuf[256..] stay 0xFF (write padding)
+        // txbuf[n..] stay 0xFF (write padding)
+        if (src == CAL_HARVEST) {
+          harvest_fill(k, txbuf, n);
+        }
+        else {
+          pattern_fill(k, txbuf);
+        }
         if (!loop_write(txbuf, n)) {
           report_xfer(y);
           b++;
           break;
         }
-        const uint32_t reads = (per_y + nvar - 1) / nvar;
+        // cp: per_y reads per y over all buffers; ch: per_y of each
+        const uint32_t reads = src == CAL_HARVEST ? per_y : (per_y + nvar - 1) / nvar;
         for (uint32_t r = 0; r < reads; r++) {
           j++;
           if (!loop_read(rxbuf, n)) {
@@ -1843,7 +1935,7 @@ static void print_settings()
 // returns true when a 't' command asks for a transaction now
 static bool poll_commands()
 {
-  static char line[16];
+  static char line[32]; // hp<seed>:<i> needs up to 23
   static size_t len = 0;
   bool go = false;
   while (Serial.available()) {
@@ -1965,6 +2057,9 @@ static bool poll_commands()
       Serial.println("cp context: " + context_desc());
       break;
     }
+    case 'h':
+      harvest_cmd(line + 1);
+      break;
     case 'o':
       loop_only = v;
       print_settings();
@@ -1996,10 +2091,13 @@ static bool poll_commands()
         calibrate_write(strtoul(line + 2, nullptr, 10));
       }
       else if (line[1] == 'p') {
-        calibrate(strtoul(line + 2, nullptr, 10), true);
+        calibrate(strtoul(line + 2, nullptr, 10), CAL_PATTERN);
+      }
+      else if (line[1] == 'h') {
+        calibrate(strtoul(line + 2, nullptr, 10), CAL_HARVEST);
       }
       else {
-        calibrate(v, false);
+        calibrate(v, CAL_PRBS);
       }
       continue;
     }
