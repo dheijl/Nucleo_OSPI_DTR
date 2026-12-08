@@ -174,6 +174,7 @@ order; Macronix mode swaps byte pairs in octal DTR).
 | `i<n>[:<hex>]` | the Au's input delay: IDELAY tap 0..31 (78 ps each) on all its IO inputs, or on the lines in the hex mask (`i3:81` = IO0 and IO7); prints the taps the Au reports |
 | `j<n>`   | the Au's CLK input delay: IDELAY tap 0..31 (the Au samples later, and sends read data later); prints the taps |
 | `cw<n>`  | calibrate the Au's write sampling per IO line with n PRBS writes per skew value (default 1000), see below |
+| `cwh<n>` | the same with the harvested PRBS transfers (`hp<seed>:<i>`): n writes of each per skew value (default 100), see below |
 
 There is no `s<n>` any more: DTR needs the sample shift off.
 
@@ -243,6 +244,15 @@ on any line, writes done, bad writes per line), `CALW: all lines clean
 A line without a clean s, or a character received, sets the taps back.
 Use 10,000 or more writes per s: with 1000, errors at 1e-4 and below don't
 show and the windows look too wide.
+
+**Write harvesting** (`cwh<n>`, 2026-12-08): the same
+sweep, but each s writes the harvested transfers (`hp<seed>:<i>`, the
+PRBS data of an `m2` run) n times each instead of new seeds; loop
+transfers (`h<seed>:<i>`) are refused, as the Au can only check PRBS data.
+AlchitryAuTests `loop_test.py --wauto` harvests them (`m2` runs with each
+line's taps just outside its own window), replays them with `cwh<n>` and
+sets the final taps itself from the per-line maps (the Au's README,
+"Automatic write calibration").
 
 First results (data taps only, before the CLK IDELAY; `l8 q1 k1 u1`): at
 70 MHz tap 0 had 6.1e-3 bad writes, tap 5 8.4e-2, more taps worse; at

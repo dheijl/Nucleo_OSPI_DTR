@@ -70,7 +70,7 @@
 //            171+k (signed) inverted, or only the lines in the hex mask
 //   h<seed>:<i>   harvesting: add transfer i of seed <seed> (its loopback
 //            data, as r<n> in m0) to the harvested list, quietly;
-//            hp<seed>:<i> the same with its PRBS data (m1, m3); hc clears
+//            hp<seed>:<i> the same with its PRBS data (m1, m2, m3); hc clears
 //            the list, h or h? prints its size. Up to HARV_MAX transfers.
 //            loop_test.py --save collects transfers that failed in a run,
 //            --hcalibrate uploads them (see "Harvesting" below).
@@ -91,6 +91,10 @@
 //            put every line in the middle of its own clean run (see
 //            calibrate_write). Needs working reads (the results come back
 //            in status reads): c<n> first.
+//   cwh<n>   the same with the harvested transfers (hp<seed>:<i>, PRBS
+//            only) instead of new seeds: n writes of each per s (default
+//            100). Harvest them with m2 runs (r<n>) at taps just outside
+//            each line's window; loop_test.py --wauto does it all.
 //
 // PRBS tests (Au opcodes 0xA_/0xB_/0xC_ + lines, see the Au's README): the
 // seed of each transfer goes to the Au in a 32-bit SDR address phase on
@@ -272,7 +276,7 @@ constexpr uint32_t HARV_MAX = 512;
 struct Harvested {
   uint32_t seed;
   uint32_t i;
-  bool prbs;       // PRBS data of the transfer (m1, m3), else loopback data (m0)
+  bool prbs;       // PRBS data of the transfer (m1, m2, m3), else loopback data (m0)
 };
 static Harvested harv[HARV_MAX];
 static uint32_t harv_count = 0;
@@ -310,7 +314,7 @@ static bool poll_commands();
 static void loop_run(uint32_t count);
 enum CalSource { CAL_PRBS, CAL_PATTERN, CAL_HARVEST }; // c, cp, ch
 static void calibrate(uint32_t per_y, CalSource src);
-static void calibrate_write(uint32_t per_tap);
+static void calibrate_write(uint32_t per_s, bool harvested);
 static void set_input_delay(const char* arg, bool clk);
 static bool prbs_selftest();
 static void print_hex(uint8_t x);
@@ -1505,12 +1509,11 @@ static uint8_t bad_lines(uint8_t bits)
 
 static uint8_t active_lines() { return lines == 8 ? 0xFF : lines == 4 ? 0x0F : 0x01; }
 
-// One PRBS write for the write calibration, then the Au's status. Returns
+// One PRBS write (of the given seed) for the write calibration, then the Au's status. Returns
 // the IO lines with bad bits (0 = clean); a failed transfer, a lost write or
 // a wrong seed counts for all lines.
-static uint8_t cal_write(uint32_t i, uint32_t n)
+static uint8_t cal_write(uint32_t seed, uint32_t n)
 {
-  uint32_t seed = xfer_seed(i);
   prbs_fill(seed, txbuf, n);
   if (!(ospi_cmd(prbs_write_op(), 0, n + write_pad(), false, true, seed)
         && ospi_transmit(txbuf))) {
@@ -1557,8 +1560,13 @@ static bool longest_clean(int32_t lo, int32_t hi, F bad, int32_t& a, int32_t& b)
 // tap to its middle plus the CLK tap (the line with the earliest middle gets
 // data tap 0). An s stops early once every line in use has 10 bad writes.
 // Any character received stops it (the taps are then set back).
+// harvested (cwh<n>): instead of per_s writes with new seeds, per_s writes
+// of each harvested transfer (hp<seed>:<i> only: the Au can check PRBS data
+// alone), in list order; the rest is the same. loop_test.py --wauto uses
+// the per-line maps and sets the final taps itself.
 // Output:
 //   CALW: s-31..s31 (data tap - CLK tap), <per_s> PRBS writes ...
+//         (cwh: ..., <per_s> writes of each of <h> harvested PRBS transfers ...)
 //   CALW <s> <bad> <done> <IO0> .. <IO7>   per s: bad writes (any line),
 //                                          writes done, bad writes per line
 //   CALW: all lines clean s<a>..s<b> (<w> values)    (or: no common clean s)
@@ -1567,14 +1575,30 @@ static bool longest_clean(int32_t lo, int32_t hi, F bad, int32_t& a, int32_t& b)
 //   CALW: no clean s on IO<k>, taps set back  |  CALW: stopped, taps set back
 //   Au input delay taps ...
 //   CALW END
-static void calibrate_write(uint32_t per_s)
+static void calibrate_write(uint32_t per_s, bool harvested)
 {
   if (per_s == 0) {
-    per_s = 1000;
+    per_s = harvested ? 100 : 1000;
   }
   const uint32_t n = loop_len;
   const uint8_t used = active_lines();
-  Serial.println("CALW: s-31..s31 (data tap - CLK tap), " + String(per_s) + " PRBS writes of " + String(n) + " bytes per s, " + String(lines) + " line(s), " + String(clk_mhz) + " MHz, fill " + (fast_fill ? "32-bit" : "HAL") + ", per line");
+  if (harvested) {
+    uint32_t loops = 0;
+    for (uint32_t k = 0; k < harv_count; k++) {
+      loops += !harv[k].prbs;
+    }
+    if (harv_count == 0 || loops) {
+      Serial.println(harv_count == 0 ? String("CALW: no harvested transfers (hp<seed>:<i>)")
+                                     : "CALW: " + String(loops) + " harvested transfers are loopback data (h<seed>:<i>): the Au can only check PRBS writes (hp<seed>:<i>)");
+      Serial.println("CALW END");
+      return;
+    }
+    Serial.println("CALW: s-31..s31 (data tap - CLK tap), " + String(per_s) + " writes of each of " + String(harv_count) + " harvested PRBS transfers of " + String(n) + " bytes per s, " + String(lines) + " line(s), " + String(clk_mhz) + " MHz, fill " + (fast_fill ? "32-bit" : "HAL") + ", per line");
+  }
+  else {
+    Serial.println("CALW: s-31..s31 (data tap - CLK tap), " + String(per_s) + " PRBS writes of " + String(n) + " bytes per s, " + String(lines) + " line(s), " + String(clk_mhz) + " MHz, fill " + (fast_fill ? "32-bit" : "HAL") + ", per line");
+  }
+  const uint32_t total = harvested ? per_s * harv_count : per_s; // writes per s
   warmup();
   AuStatus st = {};
   if (!read_status(st, true) || st.taps[0] > 31 || st.clk_tap > 31) {
@@ -1614,8 +1638,16 @@ static void calibrate_write(uint32_t per_s)
         bl[k] = (used >> k & 1) ? 9999 : 0;
       }
     }
-    while (ok && done < per_s) {
-      uint8_t m = cal_write((sk + 31) * per_s + done, n);
+    while (ok && done < total) {
+      uint32_t seed;
+      if (harvested) {
+        const Harvested& h = harv[done / per_s];
+        seed = xfer_seed_of(h.seed, h.i);
+      }
+      else {
+        seed = xfer_seed((sk + 31) * per_s + done);
+      }
+      uint8_t m = cal_write(seed, n);
       done++;
       if (m) {
         ba++;
@@ -2088,7 +2120,8 @@ static bool poll_commands()
         loop_run(v);
       }
       else if (line[1] == 'w') {
-        calibrate_write(strtoul(line + 2, nullptr, 10));
+        const bool h = line[2] == 'h'; // cwh<n>: harvested PRBS writes
+        calibrate_write(strtoul(line + (h ? 3 : 2), nullptr, 10), h);
       }
       else if (line[1] == 'p') {
         calibrate(strtoul(line + 2, nullptr, 10), CAL_PATTERN);
