@@ -167,7 +167,8 @@ order; Macronix mode swaps byte pairs in octal DTR).
 | `o<n>`   | `r<n>` repeats transfer n (its data, and seed in `m1`/`m2`) on every iteration; `o0` off (default) |
 | `v<n>`   | `v1`: hex of the data after each loopback error          |
 | `m<n>`   | what `r<n>` runs: `m0` loopback (default), `m1` PRBS read only, `m2` PRBS write only, `m3` loopback with the PRBS bytes (no address phase) |
-| `u<n>`   | FIFO access in the data phase: `u0` HAL, a byte at a time (default; CLK stalls between data cycles), `u1` 32-bit, 16 bytes per FIFO check (CLK runs continuously up to 80 MHz; `r<n>` then prints FIFO stall counts, see below) |
+| `u<n>`   | FIFO access in the data phase: `u0` HAL, a byte at a time (default; CLK stalls between data cycles), `u1` 32-bit, 16 bytes per FIFO check (CLK runs continuously up to 80 MHz; `r<n>` then prints FIFO stall counts, see below), `u2` MDMA (data phases of 32 bytes and more, shorter ones as `u1`; see "u2: MDMA"), `u3` MDMA with a quiet wait (CPU off the bus for 90 % of the data phase) |
+| `b<n>`   | MDMA accesses with `u2`/`u3`: `b0` single 32-bit, `b1` 4-beat bursts on the SRAM side, `b2` 4-beat bursts on both sides, also on `DR` (default; see "u2: MDMA") |
 | `c<n>`   | calibrate `y` at the current `k` with n PRBS reads per y (default 1000), see below |
 | `cp<n>`  | the same with 12 crafted buffers (crosstalk, isolated pulses, PRBS7 per line, switching, long runs), stored with loop writes; also counts bad reads per IO line |
 | `g<L>`, `g<b>:<a>[:<k>[:<hex>]]` | `cp<n>` reads the real bytes around the IO1 crosstalk failure (seed 1 transfer 4366010 byte 171) instead: ±L, or b before and a after, byte 171+k inverted or only the lines in the hex mask flipped; `g0` off (default) |
@@ -561,6 +562,166 @@ settings, see the Au README):
 - The transfer rate (~64,000/s, 16 MB/s each way) is the same at 75, 80 and
   90 MHz: per-transfer overhead (command setup, DRQ, TC, data generation and
   compare) dominates; the two data phases are ~2.8 us of ~15.6 us at 90 MHz.
+
+### u2: MDMA (2026-12-09)
+
+`u2` lets the MDMA move the data phase (`ospi_transmit_mdma` /
+`ospi_receive_mdma`), so CLK can run continuously above 80 MHz, mainly
+for honest read tests at 90 MHz and up. It will not raise the transfer
+rate much (see the last point above).
+
+- Channel 0, programmed directly (no HAL MDMA handle, no interrupts), on
+  the OCTOSPI1 FIFO threshold request: one buffer transfer of 16 bytes
+  (`FIFO_THRESHOLD`) per FTF, 32-bit single accesses, priority very high.
+  The CPU polls for the end and samples `SR` meanwhile.
+- Why not the HAL's `HAL_OSPI_Transmit_DMA` / `HAL_OSPI_Receive_DMA`:
+  they are interrupt driven (an MDMA handle linked to `hospi.hmdma`,
+  `OCTOSPI1_IRQHandler` and `MDMA_IRQHandler`, neither of which STM32duino
+  provides, plus completion callbacks), while this firmware is polled and
+  sequential. They also make the MDMA block the whole length, which with
+  32-bit accesses must be a multiple of 4, so lengths like 258 (256 +
+  write padding) would force byte accesses: 4 times as many slow `DR`
+  accesses, the very bottleneck `u2` is meant to remove. And polling lets
+  the CPU watch `FLEVEL` during the transfer for the stall counters. Same
+  reasoning as `u1`, which bypasses `HAL_OSPI_Transmit/Receive` too.
+- 32-bit accesses move multiples of 4 bytes: the MDMA moves the first
+  `n & ~3`. A write's last 0..3 bytes are a second, chained MDMA step (a
+  linked list item, `mdma_tail_node`: byte writes on the next FTF), so the
+  CPU never writes `DR` during the transfer. A read's last 0..3 bytes are
+  read by the CPU after TC, when the bus is done (can't stall CLK).
+- Data phases shorter than 32 bytes (`MDMA_MIN_LEN`, the FIFO size) use
+  the `u1` code: a read that fits in the FIFO cannot stall CLK, and the
+  MDMA setup would cost more than it saves. Here that is the 2-byte warmup
+  and the status reads. Longer than `MDMA_BUF_LEN` (4096) also falls back
+  to `u1`.
+- The data goes through `mdma_buf`, 32-byte aligned in AXI SRAM: the
+  D-cache is on (STM32duino), so the buffer is cleaned before a write and
+  invalidated after a read. Its own buffer, because invalidating a caller's
+  buffer would also throw away other variables sharing its cache lines.
+- Every exit clears `DMAEN`: otherwise `HAL_OSPI_Abort` would call
+  `HAL_MDMA_Abort` on a handle this code doesn't use.
+- Stall counters: the same `FIFO:` line, but sampled continuously while the
+  MDMA works, and an event is a change into empty/full (not every poll
+  that saw it), so the event counts are not comparable with `u1`'s; the
+  transfer counts are.
+
+Also `u3`: the same MDMA transfer, but the CPU only spins on the DWT
+cycle counter (no bus access) for the first 90 % of the data phase, so
+its polling can't slow the MDMA down; no `FIFO:` line then. And `b<n>`:
+MDMA accesses per 16-byte request, `b0` 4 single 32-bit accesses, `b1` a
+4-beat burst on the SRAM side, `b2` (default) 4-beat bursts on both sides,
+also on the fixed `DR` address.
+
+With `u2`/`u3`, `r<n>` prints a `TIME:` line before `END`: the data phases
+timed with the DWT cycle counter, from the start (write: `DMAEN` set; read:
+`AR`/`IR` rewritten) until TC is seen, as excess over the ideal bus time
+(8 SDR instruction cycles, dummy cycles on reads, data at 2 bytes per CLK
+cycle on 8 lines), min/avg/max in ns. The excess contains fixed overhead
+(start latency, NCS, end detection) of the form a ns + b CLK cycles;
+measured at several rates, whatever lies above that fit is CLK stalled.
+
+Results 2026-12-09 (setup C, recommended settings per rate, 100,000 loop
+transfers of 254 bytes, i.e. 256-byte writes without CPU tail bytes):
+
+- `FIFO:` with `u2` (`b0`): reads full 0 at 75-90 MHz (was 54 % at 90 MHz
+  with `u1`). Writes looked empty in ~every transfer, but that was the
+  counter counting the normal end-of-write drain before the MDMA reported
+  done (fixed: only counted while the MDMA still has bytes). The counter
+  samples too slowly for short stalls; the `TIME:` line is the measurement.
+- Bufferable writes (`BWM`) to `DR`: no difference (kept). FIFO threshold
+  8 instead of 16 (requests earlier, but twice as many): worse, every write
+  stalled ~5 times. So the cost per request/access is the problem, not the
+  request coming too late.
+- 90 MHz `u3`, avg excess write / read: `b0` 669 / 990 ns, `b1` 669 /
+  1178 ns, `b2` **207 / 567 ns**. The slow part is the single accesses to
+  `DR`; bursts there fix it, and the data stays correct.
+- `u3 b2` over 10/75/80/90 MHz: writes 992/261/247/209 ns, which fits
+  149 ns + 8.4 CLK cycles at every rate (80 and 90 MHz on or below the fit):
+  **writes run with a continuous clock at 90 MHz.** Reads 1010/430/612/567
+  ns: 80 and 90 MHz are 150-190 ns above the fit, but `u2` saw the FIFO
+  full 0 times in 200,000 reads, so that is the MDMA emptying the last
+  bytes after the bus is done, not CLK stalling.
+- `u2` vs `u3` with `b2`: 50-120 ns apart; the polling hardly matters any
+  more, and `u2` keeps the stall counters.
+- Transfer rate: ~55,000/s with `b2` at 90 MHz (`u1`: ~64,000/s): the
+  setup and cache handling per transfer cost more than the faster data
+  phase saves at 256 bytes.
+
+`quicktest_u2.sh` in the Au directory runs the `quicktest.sh` settings with
+`u2` (and the default `b2`), 258-byte writes. First run (1M per rate, 0
+bad): one stall at the end of every write at 75-90 MHz, write excess
+~480-540 ns instead of ~210-250: the CPU wrote the last 2 bytes after
+seeing the MDMA done, by then the FIFO had run empty (CLK paused ~250-300
+ns before the last cycle). Hence the chained second step above. Also: the
+start time was taken after the transfer start, an interrupt in between
+gave negative excess (-894 ns min at 75 MHz); now taken just before. And
+the read end is now TC (last byte off the bus) instead of the MDMA being
+done, so the read excess shows CLK stalls only.
+
+Then with the chained step (`quicktest_u2.sh`, 1M per rate, 0 bad): write
+empty 1 % at 75 MHz, 0.03 % at 80, but still 30 % at 90 (the chained step
+waits for FTF, 16 bytes free, and the MDMA must fetch the item first).
+Read excess at 80/90 MHz ~200 ns above the fit through 10 and 75 MHz.
+
+**Length test (`u3`, 62 vs 254 bytes, writes 64/256 so no tail bytes):**
+stalls scale with the length, fixed overhead doesn't (the ideal time
+already does).
+
+| avg excess    | 62 bytes | 254 bytes | difference |
+| ------------- | -------- | --------- | ---------- |
+| write 75 MHz  | 383 ns   | 378 ns    | -5         |
+| read 75 MHz   | 280 ns   | 280 ns    | 0          |
+| write 90 MHz  | 394 ns   | 389 ns    | -5         |
+| write 80 MHz  | 385 ns   | 363 ns    | -22        |
+| read 80 MHz   | 294 ns   | 447 ns    | **+153**   |
+| read 90 MHz   | 296 ns   | 465 ns    | **+169**   |
+
+- Writes run with a continuous clock at 75 and 90 MHz.
+- Reads at 90 MHz do stall: ~14 ns (about one CLK cycle) per 16-byte
+  chunk. The `read full` counter never saw it: either the OCTOSPI stops CLK
+  before FLEVEL reaches 32, or the pauses are too short for the sampling.
+- The MDMA reads `DR` in indirect mode at ~165 MB/s at most (1587 ns of
+  bus time took ~1756 ns): enough for 75 MHz (150 MB/s), borderline at 80
+  (160 MB/s, the jump between 75 and 80 seen before), too slow at 90
+  (180 MB/s). Writes are posted (no waiting for `DR`), reads are not.
+- So the 90 MHz reads, with `u1` and with MDMA, still have short CLK
+  pauses; only the 90 MHz writes are new continuous-clock results.
+- 80 MHz reads stall too, about as much as at 90 (~one CLK cycle per
+  16-byte chunk), 75 MHz not at all: a sharp step, so rather a fixed MDMA
+  latency per request (~100 ns from FTF, 16 bytes present, until its first
+  read frees FIFO space) than a throughput limit: the next 16 bytes take
+  107 ns at 75 MHz, 100 at 80, 89 at 90. **Reads run with a continuous
+  clock only up to 75 MHz.** The earlier "80 MHz continuous in both
+  directions" (u1, 2026-12-07/09) relied on the same blind `read full`
+  counter, so 80 MHz reads probably had these pauses then too.
+
+**Same length test with `u1`** (`TIME:` now also measured for `u1`, data
+phases of 32+ bytes; stall time = 254-byte minus 62-byte excess):
+
+| stall per extra 192 bytes | 75 MHz   | 80 MHz   | 90 MHz   |
+| ------------------------- | -------- | -------- | -------- |
+| `u1` write                | +117 ns  | +196 ns  | +329 ns  |
+| `u1` read                 | +1098 ns | +1146 ns | +1282 ns |
+| `u3 b2` write             | -5       | -22      | -5       |
+| `u3 b2` read              | 0        | +153     | +169     |
+
+- `u1` reads stall heavily at every rate: the CPU empties the FIFO at
+  only ~80 MB/s, half the bus rate (192 bytes in ~2.4 us instead of
+  1.3). The earlier "90-100 ns per 16 bytes" estimate came from the
+  counter and was wrong.
+- `u1` writes stall too, more with higher rates.
+- The counters were blind to both: `read full` 1.8 % at 75 MHz while CLK
+  was stopped for a large part of every read; most likely the OCTOSPI
+  stops CLK before FLEVEL reaches 32. `write empty` ~0.1 %.
+- `u1`'s higher transfer rate (~61,700/s vs ~54,000/s) is only its lower
+  setup cost per transfer.
+- **So every `u1` result (2026-12-07 on) had long pauses in the reads and
+  short ones in the writes.** The "continuous clock" conclusions based on
+  `u1` (reads 80 / writes 60 MHz limit, "80 MHz continuous in both
+  directions") don't hold. With `u2`/`u3` and `b2`: writes continuous up
+  to 90 MHz (apart from the end-of-write stall in ~30 % of 258-byte
+  writes at 90), reads up to 75 MHz, ~1 CLK cycle pause per 16 bytes at
+  80-90 MHz.
 
 Also found with the PRBS tests: in octal DTR the OCTOSPI clears address
 bit 0 (RM0468 25.4.8: the start address must be even; here also with DQS

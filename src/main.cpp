@@ -34,7 +34,13 @@
 //   u<n>     how the data phase uses the OCTOSPI FIFO: u0 = HAL_OSPI_Transmit
 //            / HAL_OSPI_Receive, a byte at a time (default: slower than the
 //            bus, so CLK stalls between data cycles), u1 = 32-bit accesses
-//            (ospi_transmit / ospi_receive: CLK mostly runs continuously)
+//            (ospi_transmit / ospi_receive: CLK mostly runs continuously,
+//            up to 80 MHz), u2 = MDMA (data phases of 32 bytes and more;
+//            shorter ones as u1), u3 = MDMA, but the CPU doesn't poll during
+//            the first 90 % of the data phase (r<n> then prints no FIFO line,
+//            only the TIME line, see PhaseTime)
+//   b<n>     MDMA accesses (u2/u3): b0 = single 32-bit accesses, b1 =
+//            4-beat bursts on the SRAM side, b2 = also on DR (default)
 //   t        do one transaction now, without waiting for DRQ (scope checks)
 //   ?        print the current settings
 //
@@ -298,8 +304,31 @@ static uint32_t warmup_bytes = 196; // w<n>
 static bool echo_mode = false;
 // u<n>: how the data phase uses the OCTOSPI FIFO: u0 = HAL_OSPI_Transmit /
 // HAL_OSPI_Receive (one byte per access, with a timeout check per byte),
-// u1 = 32-bit accesses (see ospi_transmit / ospi_receive)
-static bool fast_fill = false;
+// u1 = 32-bit accesses by the CPU, u2 = MDMA (see ospi_transmit /
+// ospi_receive), u3 = MDMA with a quiet wait (see mdma_quiet_wait)
+enum FillMode : uint32_t { FILL_HAL = 0, FILL_CPU = 1, FILL_MDMA = 2, FILL_MDMA_QUIET = 3 };
+static uint32_t fill_mode = FILL_HAL;
+static const char* const fill_names[] = { "HAL", "32-bit", "MDMA", "MDMA, quiet wait" };
+// u2: data phases shorter than this use the u1 code: they fit in the
+// 32-byte FIFO (a read cannot stall CLK, a write is over before a stall
+// matters), so setting up the MDMA would only cost time
+static constexpr uint32_t MDMA_MIN_LEN = 32;
+// u2 moves the data through this buffer (cache maintenance on whole 32-byte
+// lines of a buffer of its own: the caller's buffer may share cache lines
+// with other variables, which an invalidate would destroy). Longer data
+// phases fall back to u1.
+static constexpr uint32_t MDMA_BUF_LEN = 4096;
+alignas(32) static uint8_t mdma_buf[MDMA_BUF_LEN];
+static MDMA_Channel_TypeDef* const MDMA_CH = MDMA_Channel0;
+// b<n>: MDMA accesses per 16-byte request: b0 = 4 single 32-bit accesses
+// on both sides, b1 = one 4-beat burst on the SRAM side, b2 = 4-beat
+// bursts on both sides, also on the fixed DR address (default). Measured
+// 2026-12-09 (DWT timing, 90 MHz, 254 bytes): b0 stalls CLK on writes and
+// falls behind on reads (the DR accesses are the slow part; b1 doesn't
+// help), b2 cuts ~450 ns per data phase and keeps up at 90 MHz; data
+// correct with the fixed-address bursts.
+static uint32_t mdma_burst = 2;
+static const char* const burst_names[] = { "single", "burst SRAM", "burst SRAM+DR" };
 // FIFO threshold in bytes (HAL value; the register field FTHRES is one less):
 // FTF = at least this many bytes free (write) / present (read); the u1 loops
 // move this many bytes per SR check. Must be a multiple of 4, at most 32.
@@ -308,9 +337,31 @@ static constexpr uint32_t FIFO_THRESHOLD = 16;
 // and prints them): FLEVEL 0 seen while a write still has bytes to queue
 // (FIFO empty: CLK stops, or is about to), FLEVEL 32 seen during a read
 // (FIFO full: CLK stopped). Sampled once per 16-byte chunk, so a short
-// empty/full between two polls can be missed.
+// empty/full between two polls can be missed. u2 samples SR continuously
+// while the MDMA works and counts each change into empty/full as one event,
+// so its event counts are closer to the real number of stalls.
 static uint32_t fifo_empty_events, fifo_empty_xfers;
 static uint32_t fifo_full_events, fifo_full_xfers;
+// u1/u2/u3 data phase timing with the DWT cycle counter (no bus access, so it
+// doesn't disturb the MDMA like the SR sampling may): measured = from just
+// before the start (write: DMAEN set; read: AR/IR rewritten) until TC is
+// seen (reads: TC itself, even when the MDMA is still emptying the FIFO); ideal =
+// the bus cycles at clk_mhz (8 SDR instruction cycles, the dummy cycles on
+// reads, the data at 2 x lines bits per cycle); excess = measured - ideal,
+// in CPU cycles. The smallest excess is the fixed overhead (start latency,
+// end detection); more than that = CLK stopped (FIFO empty/full) or late
+// end detection. r<n> resets and prints them (TIME: line).
+struct PhaseTime {
+  uint32_t count;
+  int64_t sum;    // of the excess
+  int32_t min, max;
+  uint32_t ideal; // of the last one
+};
+static PhaseTime time_wr, time_rd;
+static void time_reset()
+{
+  time_wr = time_rd = { 0, 0, INT32_MAX, INT32_MIN, 0 };
+}
 
 static void init_pins();
 static bool set_clk(uint32_t mhz, bool quiet = false);
@@ -343,9 +394,13 @@ static void print_hex32(uint32_t x);
 // shorter, its last 0..3 bytes go one at a time. Otherwise the same
 // sequence as the HAL (FMODE indirect write, wait for TC, clear it, state
 // READY).
+// u2 lets the MDMA fill the FIFO (ospi_transmit_mdma), for data phases of
+// MDMA_MIN_LEN..MDMA_BUF_LEN bytes; others use the u1 code.
+static bool ospi_transmit_cpu(const uint8_t* data);
+static bool ospi_transmit_mdma(const uint8_t* data, uint32_t n);
 static bool ospi_transmit(const uint8_t* data)
 {
-  if (!fast_fill) {
+  if (fill_mode == FILL_HAL) {
     uint32_t t0 = millis();
     if (HAL_OSPI_Transmit(&hospi, const_cast<uint8_t*>(data), OSPI_TIMEOUT_MS) != HAL_OK) {
       note_fail("write (HAL_OSPI_Transmit)", 0, hospi.Instance->DLR + 1, t0);
@@ -353,16 +408,33 @@ static bool ospi_transmit(const uint8_t* data)
     }
     return true;
   }
+  uint32_t n = hospi.Instance->DLR + 1;
+  if (fill_mode >= FILL_MDMA && n >= MDMA_MIN_LEN && n <= MDMA_BUF_LEN) {
+    return ospi_transmit_mdma(data, n);
+  }
+  return ospi_transmit_cpu(data);
+}
+
+static uint32_t phase_ideal(uint32_t n, bool write);
+static void phase_record(PhaseTime& t, uint32_t start, uint32_t end, uint32_t ideal);
+
+// u1 also records the TIME: data phase timing (PhaseTime), for data phases
+// of MDMA_MIN_LEN bytes and more, as u2/u3 do, so the three can be compared
+// (start just before the first DR write / the AR or IR write, end at TCF)
+static bool ospi_transmit_cpu(const uint8_t* data)
+{
   if (hospi.State != HAL_OSPI_STATE_CMD_CFG) {
     note_fail("write: state not CMD_CFG", 0, 0, millis());
     return false;
   }
   OCTOSPI_TypeDef* o = hospi.Instance;
   uint32_t n = o->DLR + 1;
+  const uint32_t ideal = phase_ideal(n, true);
   MODIFY_REG(o->CR, OCTOSPI_CR_FMODE, 0U); // FMODE 00 = indirect write
   uint32_t t0 = millis();
   uint32_t k = 0;
   bool empty_seen = false;
+  const uint32_t start = DWT->CYCCNT;
   while (k < n) {
     uint32_t sr = o->SR;
     if (!(sr & OCTOSPI_SR_FTF)) {
@@ -398,6 +470,9 @@ static bool ospi_transmit(const uint8_t* data)
       return false;
     }
   }
+  if (n >= MDMA_MIN_LEN) {
+    phase_record(time_wr, start, DWT->CYCCNT, ideal);
+  }
   o->FCR = OCTOSPI_FCR_CTCF;
   hospi.State = HAL_OSPI_STATE_READY;
   return true;
@@ -413,9 +488,13 @@ static bool ospi_transmit(const uint8_t* data)
 // cannot fill the FIFO), words first, then 0..3 single bytes. Otherwise the
 // same sequence as the HAL (FMODE indirect read, start by rewriting AR or
 // IR, wait for TC, clear it, state READY).
+// u2 lets the MDMA empty the FIFO (ospi_receive_mdma), for data phases of
+// MDMA_MIN_LEN..MDMA_BUF_LEN bytes; others use the u1 code.
+static bool ospi_receive_cpu(uint8_t* data);
+static bool ospi_receive_mdma(uint8_t* data, uint32_t n);
 static bool ospi_receive(uint8_t* data)
 {
-  if (!fast_fill) {
+  if (fill_mode == FILL_HAL) {
     uint32_t t0 = millis();
     if (HAL_OSPI_Receive(&hospi, data, OSPI_TIMEOUT_MS) != HAL_OK) {
       note_fail("read (HAL_OSPI_Receive)", 0, hospi.Instance->DLR + 1, t0);
@@ -423,6 +502,15 @@ static bool ospi_receive(uint8_t* data)
     }
     return true;
   }
+  uint32_t n = hospi.Instance->DLR + 1;
+  if (fill_mode >= FILL_MDMA && n >= MDMA_MIN_LEN && n <= MDMA_BUF_LEN) {
+    return ospi_receive_mdma(data, n);
+  }
+  return ospi_receive_cpu(data);
+}
+
+static bool ospi_receive_cpu(uint8_t* data)
+{
   if (hospi.State != HAL_OSPI_STATE_CMD_CFG) {
     note_fail("read: state not CMD_CFG", 0, 0, millis());
     return false;
@@ -430,7 +518,9 @@ static bool ospi_receive(uint8_t* data)
   OCTOSPI_TypeDef* o = hospi.Instance;
   uint32_t n = o->DLR + 1;
   uint32_t ar = o->AR, ir = o->IR;
+  const uint32_t ideal = phase_ideal(n, false);
   MODIFY_REG(o->CR, OCTOSPI_CR_FMODE, OCTOSPI_CR_FMODE_0); // 01 = indirect read
+  const uint32_t start = DWT->CYCCNT;
   if (o->CCR & OCTOSPI_CCR_ADMODE) {
     o->AR = ar; // starts the transfer
   }
@@ -440,8 +530,14 @@ static bool ospi_receive(uint8_t* data)
   uint32_t t0 = millis();
   uint32_t k = 0;
   bool full_seen = false;
+  uint32_t t_tc = 0; // DWT time when TCF was first seen
+  bool tc_seen = false;
   while (k < n) {
     uint32_t sr = o->SR;
+    if (!tc_seen && (sr & OCTOSPI_SR_TCF)) {
+      t_tc = DWT->CYCCNT;
+      tc_seen = true;
+    }
     uint32_t left = n - k, chunk;
     if (left >= FIFO_THRESHOLD && (sr & OCTOSPI_SR_FTF)) {
       chunk = FIFO_THRESHOLD; // FTF: at least FIFO_THRESHOLD bytes in the FIFO
@@ -479,6 +575,309 @@ static bool ospi_receive(uint8_t* data)
       return false;
     }
   }
+  if (n >= MDMA_MIN_LEN) {
+    phase_record(time_rd, start, tc_seen ? t_tc : DWT->CYCCNT, ideal);
+  }
+  o->FCR = OCTOSPI_FCR_CTCF;
+  hospi.State = HAL_OSPI_STATE_READY;
+  return true;
+}
+
+// ------------------------------------------------------------- u2: MDMA
+// The MDMA moves the data between mdma_buf and DR on the OCTOSPI's FIFO
+// threshold request (MDMA_REQUEST_OCTOSPI1_FIFO_TH): each request starts
+// one buffer transfer of FIFO_THRESHOLD bytes in 32-bit single accesses,
+// the same chunk the u1 loops move per FTF (FTF: at least that many bytes
+// free on a write, present on a read; at the end of a read also set for
+// fewer, so the last chunk may be shorter). The registers are set directly
+// (no HAL MDMA handle, no interrupts); the CPU polls for the end and
+// samples SR meanwhile for the stall counters.
+// Why not HAL_OSPI_Transmit_DMA / HAL_OSPI_Receive_DMA:
+// - They are interrupt driven (HAL_MDMA_Start_IT, the end comes from the
+//   OCTOSPI's TC interrupt): they need an MDMA_HandleTypeDef linked to
+//   hospi.hmdma, OCTOSPI1_IRQHandler and MDMA_IRQHandler calling the HAL
+//   handlers (STM32duino has neither), and completion callbacks. The rest of
+//   this firmware is polled and sequential, and the interrupt entry/exit
+//   per transfer adds latency for nothing.
+// - The MDMA block is the whole length (DLR + 1). With 32-bit accesses
+//   that must be a multiple of 4, so e.g. the 2-byte write padding would
+//   force byte accesses: 4 times as many slow DR accesses, which is the
+//   bottleneck being removed. Here the MDMA moves n & ~3 and the CPU the rest.
+// - Polling lets the CPU watch FLEVEL during the transfer (stall counters),
+//   which is the point of the measurement.
+// - Same style as u1, which also bypasses HAL_OSPI_Transmit/Receive for speed.
+// 32-bit accesses only move multiples of 4 bytes: the MDMA moves the first
+// m = n & ~3. A write's last 0..3 bytes go in a second, chained MDMA step
+// (mdma_tail_node, single byte writes): when the CPU wrote them after
+// seeing the MDMA done, the FIFO had already run empty at 75 MHz and up
+// (one CLK stall before the last cycle of every 258-byte write, ~250-300
+// ns). A read's last 0..3 bytes are read by the CPU after TC: the bus is
+// done by then, so that can't stall CLK.
+// STM32duino turns the D-cache on and mdma_buf is in cacheable AXI SRAM:
+// clean it before a write, invalidate it after a read (whole lines; it is
+// 32-byte aligned and nothing else lives in its lines).
+
+// The chained second step of a write (see above): a linked list item,
+// which the MDMA loads from memory when the first block is done; CTCIF is
+// only set after it. Same layout as the channel registers CTCR..CMDR (as
+// HAL's MDMA_LinkNodeTypeDef), at least 8-byte aligned; here 32, padded to
+// two whole cache lines, so cleaning it can't touch other variables.
+struct alignas(32) MdmaNode {
+  uint32_t ctcr, cbndtr, csar, cdar, cbrur, clar, ctbr, reserved, cmar, cmdr;
+  uint32_t pad[6];
+};
+static MdmaNode mdma_tail_node;
+
+// clar: address of the next linked list item, 0 = none
+static void mdma_start(uint32_t src, uint32_t dst, uint32_t len, bool to_dr, uint32_t clar = 0)
+{
+  MDMA_Channel_TypeDef* ch = MDMA_CH;
+  ch->CCR = 0; // EN off: the other registers are only writable then
+  ch->CIFCR = MDMA_CIFCR_CTEIF | MDMA_CIFCR_CCTCIF | MDMA_CIFCR_CBRTIF
+    | MDMA_CIFCR_CBTIF | MDMA_CIFCR_CLTCIF;
+  constexpr uint32_t WORD = 2; // SSIZE, DSIZE, SINCOS, DINCOS: 10 = 32 bits
+  constexpr uint32_t INC = 2;  // SINC, DINC: 10 = increment (00 = fixed: DR)
+  // TRGM 00: one buffer transfer (TLEN + 1 bytes) per request; SWRM 0:
+  // hardware request; SBURST/DBURST: single accesses or 4-beat bursts
+  // (b<n>, see mdma_burst)
+  // BWM: bufferable writes, the MDMA doesn't wait for each write's response
+  // before the next. Also for the writes to DR (as the CPU's writes in u1),
+  // though there it made no difference: 90 MHz writes ran the FIFO empty in
+  // 93 % of the transfers (254 bytes) with and without it (2026-12-09).
+  uint32_t ctcr = (WORD << MDMA_CTCR_SSIZE_Pos) | (WORD << MDMA_CTCR_DSIZE_Pos)
+    | ((FIFO_THRESHOLD - 1) << MDMA_CTCR_TLEN_Pos) | MDMA_CTCR_BWM;
+  constexpr uint32_t BURST4 = 2; // SBURST/DBURST: 010 = 4 beats (16 bytes = TLEN + 1)
+  const uint32_t mem_burst = mdma_burst >= 1 ? BURST4 : 0;
+  const uint32_t dr_burst = mdma_burst >= 2 ? BURST4 : 0;
+  if (to_dr) {
+    ctcr |= (INC << MDMA_CTCR_SINC_Pos) | (WORD << MDMA_CTCR_SINCOS_Pos)
+      | (mem_burst << MDMA_CTCR_SBURST_Pos) | (dr_burst << MDMA_CTCR_DBURST_Pos);
+  }
+  else {
+    ctcr |= (INC << MDMA_CTCR_DINC_Pos) | (WORD << MDMA_CTCR_DINCOS_Pos)
+      | (dr_burst << MDMA_CTCR_SBURST_Pos) | (mem_burst << MDMA_CTCR_DBURST_Pos);
+  }
+  ch->CTCR = ctcr;
+  ch->CBNDTR = len; // block = the whole transfer, no repeats
+  ch->CSAR = src;
+  ch->CDAR = dst;
+  ch->CBRUR = 0;
+  ch->CLAR = clar;
+  ch->CMAR = 0;
+  ch->CMDR = 0;
+  // SBUS/DBUS 0 = AXI: DR (AHB3, via the AXI bus matrix) and AXI SRAM;
+  // only the TCMs need 1
+  ch->CTBR = MDMA_REQUEST_OCTOSPI1_FIFO_TH << MDMA_CTBR_TSEL_Pos;
+  ch->CCR = (3U << MDMA_CCR_PL_Pos) | MDMA_CCR_EN; // priority very high
+}
+
+// Stops the channel (if still running) and the OCTOSPI's DMA requests.
+// Every u2 exit goes through here: with DMAEN left set, HAL_OSPI_Abort
+// would call HAL_MDMA_Abort on hospi.hmdma, which this code doesn't use.
+static void mdma_stop()
+{
+  MDMA_CH->CCR &= ~MDMA_CCR_EN;
+  uint32_t t0 = millis();
+  while ((MDMA_CH->CCR & MDMA_CCR_EN) && millis() - t0 < 2) {
+  }
+  CLEAR_BIT(hospi.Instance->CR, OCTOSPI_CR_DMAEN);
+}
+
+// Waits until the MDMA has moved its len bytes. Meanwhile counts FIFO
+// stalls from SR: on a write FLEVEL 0 after the MDMA started and before
+// its counter reaches 0, on a read FLEVEL 32; every change into that state is one event.
+// *stalled tells whether the FIFO was in it at the last poll. u3 (sample
+// false) doesn't read SR for that: only the MDMA's own registers.
+// t_tc (reads): set to the DWT time when TCF is first seen (the last byte
+// is off the bus), *tc_seen then true; read from SR in u2 and u3 (in u3
+// only after the quiet wait).
+static bool mdma_wait(bool write, uint32_t len, uint32_t t0, bool* stalled, bool* seen, bool sample,
+                      uint32_t* t_tc = nullptr, bool* tc_seen = nullptr)
+{
+  OCTOSPI_TypeDef* o = hospi.Instance;
+  for (;;) {
+    uint32_t isr = MDMA_CH->CISR;
+    uint32_t moved = len - (MDMA_CH->CBNDTR & MDMA_CBNDTR_BNDT);
+    if (isr & MDMA_CISR_TEIF) {
+      note_fail(write ? "write: MDMA transfer error" : "read: MDMA transfer error", moved, len, t0);
+      hospi.ErrorCode = HAL_OSPI_ERROR_DMA;
+      return false;
+    }
+    if (isr & MDMA_CISR_CTCIF) {
+      return true;
+    }
+    if (millis() - t0 > OSPI_TIMEOUT_MS) {
+      note_fail(write ? "write: MDMA wait" : "read: MDMA wait", moved, len, t0);
+      hospi.ErrorCode = HAL_OSPI_ERROR_TIMEOUT;
+      return false;
+    }
+    const bool want_tc = t_tc && !*tc_seen;
+    if (!sample && !want_tc) {
+      continue;
+    }
+    uint32_t sr = o->SR;
+    if (want_tc && (sr & OCTOSPI_SR_TCF)) {
+      *t_tc = DWT->CYCCNT;
+      *tc_seen = true;
+    }
+    if (!sample) {
+      continue;
+    }
+    uint32_t level = (sr & OCTOSPI_SR_FLEVEL) >> OCTOSPI_SR_FLEVEL_Pos;
+    // write: moved < len, because once the MDMA has written its last word
+    // the FIFO draining to 0 is the normal end, not a stall (CTCIF can come
+    // later: with that case counted, 80 MHz showed 1 event in every write)
+    bool now = write ? (level == 0 && moved > 0 && moved < len) : level >= 32;
+    if (now && !*stalled) {
+      (write ? fifo_empty_events : fifo_full_events)++;
+      *seen = true;
+    }
+    *stalled = now;
+  }
+}
+
+// Ideal data phase length in CPU cycles (see PhaseTime).
+static uint32_t phase_ideal(uint32_t n, bool write)
+{
+  uint32_t clk_cycles = 8 + (write ? 0 : dummy) + n * 4 / lines;
+  return (uint32_t)((uint64_t)clk_cycles * SystemCoreClock / (clk_mhz * 1000000ULL));
+}
+
+// end: DWT time when TCF was seen (the bus is done)
+static void phase_record(PhaseTime& t, uint32_t start, uint32_t end, uint32_t ideal)
+{
+  int32_t ex = (int32_t)(end - start) - (int32_t)ideal;
+  t.count++;
+  t.sum += ex;
+  t.min = ex < t.min ? ex : t.min;
+  t.max = ex > t.max ? ex : t.max;
+  t.ideal = ideal;
+}
+
+// u3: before polling anything, spin on the DWT cycle counter (inside the
+// core, no bus access) for 90 % of the ideal data phase, so the polling
+// can't get in the MDMA's way during that time.
+static void mdma_quiet_wait(uint32_t start, uint32_t ideal)
+{
+  if (fill_mode != FILL_MDMA_QUIET) {
+    return;
+  }
+  uint32_t quiet = ideal / 10 * 9;
+  while (DWT->CYCCNT - start < quiet) {
+  }
+}
+
+static bool ospi_transmit_mdma(const uint8_t* data, uint32_t n)
+{
+  if (hospi.State != HAL_OSPI_STATE_CMD_CFG) {
+    note_fail("write: state not CMD_CFG", 0, 0, millis());
+    return false;
+  }
+  OCTOSPI_TypeDef* o = hospi.Instance;
+  const uint32_t m = n & ~3U; // the first step's part, 32-bit accesses
+  memcpy(mdma_buf, data, n);
+  SCB_CleanDCache_by_Addr((uint32_t*)mdma_buf, (n + 31) & ~31U);
+  uint32_t clar = 0;
+  if (n > m) {
+    // second step: the last 1..3 bytes, byte accesses (SSIZE, DSIZE,
+    // SINCOS 00), source incremented, DR fixed, one buffer transfer of all
+    // of them on the next FTF; the MDMA reads this when the first block is done
+    MdmaNode& t = mdma_tail_node;
+    t.ctcr = (2U << MDMA_CTCR_SINC_Pos) | ((n - m - 1) << MDMA_CTCR_TLEN_Pos) | MDMA_CTCR_BWM;
+    t.cbndtr = n - m;
+    t.csar = (uint32_t)(mdma_buf + m);
+    t.cdar = (uint32_t)&o->DR;
+    t.cbrur = 0;
+    t.clar = 0; // last item
+    t.ctbr = MDMA_REQUEST_OCTOSPI1_FIFO_TH << MDMA_CTBR_TSEL_Pos;
+    t.reserved = 0;
+    t.cmar = 0;
+    t.cmdr = 0;
+    SCB_CleanDCache_by_Addr((uint32_t*)&t, sizeof(t));
+    clar = (uint32_t)&t;
+  }
+  MODIFY_REG(o->CR, OCTOSPI_CR_FMODE, 0U); // FMODE 00 = indirect write
+  uint32_t t0 = millis();
+  const uint32_t ideal = phase_ideal(n, true);
+  mdma_start((uint32_t)mdma_buf, (uint32_t)&o->DR, m, true, clar);
+  // start time before the transfer starts: taken after it, an interrupt in
+  // between made the start late (negative excess, seen at 75 MHz)
+  const uint32_t start = DWT->CYCCNT;
+  SET_BIT(o->CR, OCTOSPI_CR_DMAEN); // FTF is set (FIFO empty): the MDMA starts, its first word starts the transfer
+  mdma_quiet_wait(start, ideal);
+  bool stalled = false, seen = false;
+  // the stall counter's "moved < len" also holds in the second step (its
+  // BNDT is 1..3), so an empty FIFO before the last bytes still counts
+  bool ok = mdma_wait(true, m, t0, &stalled, &seen, fill_mode == FILL_MDMA);
+  fifo_empty_xfers += seen;
+  if (!ok) {
+    mdma_stop();
+    return false;
+  }
+  while (!(o->SR & OCTOSPI_SR_TCF)) {
+    if (millis() - t0 > OSPI_TIMEOUT_MS) {
+      note_fail("write: TC wait", n, n, t0);
+      hospi.ErrorCode = HAL_OSPI_ERROR_TIMEOUT;
+      mdma_stop();
+      return false;
+    }
+  }
+  phase_record(time_wr, start, DWT->CYCCNT, ideal);
+  mdma_stop();
+  o->FCR = OCTOSPI_FCR_CTCF;
+  hospi.State = HAL_OSPI_STATE_READY;
+  return true;
+}
+
+static bool ospi_receive_mdma(uint8_t* data, uint32_t n)
+{
+  if (hospi.State != HAL_OSPI_STATE_CMD_CFG) {
+    note_fail("read: state not CMD_CFG", 0, 0, millis());
+    return false;
+  }
+  OCTOSPI_TypeDef* o = hospi.Instance;
+  const uint32_t m = n & ~3U; // the MDMA's part
+  uint32_t ar = o->AR, ir = o->IR;
+  MODIFY_REG(o->CR, OCTOSPI_CR_FMODE, OCTOSPI_CR_FMODE_0); // 01 = indirect read
+  const uint32_t ideal = phase_ideal(n, false);
+  mdma_start((uint32_t)&o->DR, (uint32_t)mdma_buf, m, false);
+  SET_BIT(o->CR, OCTOSPI_CR_DMAEN);
+  const uint32_t start = DWT->CYCCNT; // before the start (see ospi_transmit_mdma)
+  if (o->CCR & OCTOSPI_CCR_ADMODE) {
+    o->AR = ar; // starts the transfer
+  }
+  else {
+    o->IR = ir;
+  }
+  uint32_t t0 = millis();
+  mdma_quiet_wait(start, ideal);
+  bool stalled = false, seen = false;
+  // end of the read = TCF (the last byte off the bus), not the MDMA being
+  // done: so the timing shows CLK stalls only, not the MDMA emptying the
+  // FIFO after the bus has finished
+  uint32_t t_tc = 0;
+  bool tc_seen = false;
+  bool ok = mdma_wait(false, m, t0, &stalled, &seen, fill_mode == FILL_MDMA, &t_tc, &tc_seen);
+  fifo_full_xfers += seen;
+  while (ok && !(o->SR & OCTOSPI_SR_TCF)) {
+    if (millis() - t0 > OSPI_TIMEOUT_MS) {
+      note_fail("read: TC wait", m, n, t0);
+      hospi.ErrorCode = HAL_OSPI_ERROR_TIMEOUT;
+      ok = false;
+    }
+  }
+  if (ok) {
+    phase_record(time_rd, start, tc_seen ? t_tc : DWT->CYCCNT, ideal);
+  }
+  mdma_stop(); // before the CPU reads the last bytes: FTF is still set for them
+  if (!ok) {
+    return false;
+  }
+  for (uint32_t k = m; k < n; k++) {
+    data[k] = *(__IO uint8_t*)&o->DR;
+  }
+  SCB_InvalidateDCache_by_Addr((uint32_t*)mdma_buf, (m + 31) & ~31U);
+  memcpy(data, mdma_buf, m);
   o->FCR = OCTOSPI_FCR_CTCF;
   hospi.State = HAL_OSPI_STATE_READY;
   return true;
@@ -492,6 +891,11 @@ void setup()
   pinMode(LED_RED, OUTPUT);
   pinMode(PIN_AU_DRQ, INPUT_PULLDOWN); // idle (waiting) when the Au is not connected
   Serial.println("Nucleo_OSPI_DTR: AU on OCTOSPI1, OCTOSPIM port 1, DTR data");
+  // DWT cycle counter for the u2/u3 data phase timing (PhaseTime)
+  CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
+  DWT->LAR = 0xC5ACCE55; // Cortex-M7: unlock the DWT registers
+  DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
+  time_reset();
   if (!prbs_selftest()) {
     Serial.println("PRBS table self-test failed");
     digitalWrite(LED_RED, HIGH);
@@ -1029,10 +1433,13 @@ static const char* const* const mode_kinds[] = { kinds_loop, kinds_prbs_read, ki
 //   GOT:/WANT:[/AGAIN:] <hex>   with v1, after each ERR line
 //   PROG <done> <errors> <ms>  about once a second
 //   FIFO: write empty <xfers> (<events>), read full <xfers> (<events>)
-//                              with u1, before END: data phases in which the
+//                              with u1/u2, before END: data phases in which the
 //                              FIFO was seen empty/full = CLK stalls (see
 //                              fifo_empty_events); counts all writes and
 //                              reads of the run (status reads too)
+//   TIME: write <n> ideal <ns> ns, excess min/avg/max <ns>/<ns>/<ns> ns; read ...
+//                              with u1/u2/u3, before END: data phase timing of
+//                              data phases of 32+ bytes (see PhaseTime)
 //   END <done> <errors> <kind> <n> ... ms <ms>[ stopped]   (the mode's kinds, lower case)
 static void loop_run(uint32_t count)
 {
@@ -1041,6 +1448,7 @@ static void loop_run(uint32_t count)
   Serial.println("LOOP: " + (count ? String(count) : String("until stopped,")) + " transfers of " + String(n) + " bytes, seed " + String(loop_seed) + (loop_only ? ", only transfer " + String(loop_only) : String("")) + ", " + String(lines) + " line(s), mode " + mode_names[loop_mode]);
   warmup();
   fifo_empty_events = fifo_empty_xfers = fifo_full_events = fifo_full_xfers = 0;
+  time_reset();
   digitalWrite(LED_RED, LOW);
   uint32_t errors = 0;
   uint32_t per_kind[4] = {};
@@ -1087,7 +1495,18 @@ static void loop_run(uint32_t count)
       Serial.println("PROG " + String(done) + " " + String(errors) + " " + String(now - t0));
     }
   }
-  if (fast_fill) {
+  if (fill_mode != FILL_HAL) {
+    auto ns = [](int64_t cyc) { return String((int32_t)(cyc * 1000000000LL / (int64_t)SystemCoreClock)); };
+    auto line = [&](const char* name, const PhaseTime& t) {
+      if (t.count == 0) {
+        return String(name) + " none";
+      }
+      return String(name) + " " + String(t.count) + " ideal " + ns(t.ideal) + " ns, excess min/avg/max "
+        + ns(t.min) + "/" + ns(t.sum / t.count) + "/" + ns(t.max) + " ns";
+    };
+    Serial.println("TIME: " + line("write", time_wr) + "; " + line("read", time_rd));
+  }
+  if (fill_mode == FILL_CPU || fill_mode == FILL_MDMA) {
     Serial.println("FIFO: write empty " + String(fifo_empty_xfers) + " (" + String(fifo_empty_events)
                    + "), read full " + String(fifo_full_xfers) + " (" + String(fifo_full_events) + ")");
   }
@@ -1645,10 +2064,10 @@ static void calibrate_write(uint32_t per_s, bool harvested)
       Serial.println("CALW END");
       return;
     }
-    Serial.println("CALW: s-31..s31 (data tap - CLK tap), " + String(per_s) + " writes of each of " + String(harv_count) + " harvested PRBS transfers of " + String(n) + " bytes per s, " + String(lines) + " line(s), " + String(clk_mhz) + " MHz, fill " + (fast_fill ? "32-bit" : "HAL") + ", per line");
+    Serial.println("CALW: s-31..s31 (data tap - CLK tap), " + String(per_s) + " writes of each of " + String(harv_count) + " harvested PRBS transfers of " + String(n) + " bytes per s, " + String(lines) + " line(s), " + String(clk_mhz) + " MHz, fill " + fill_names[fill_mode] + ", per line");
   }
   else {
-    Serial.println("CALW: s-31..s31 (data tap - CLK tap), " + String(per_s) + " PRBS writes of " + String(n) + " bytes per s, " + String(lines) + " line(s), " + String(clk_mhz) + " MHz, fill " + (fast_fill ? "32-bit" : "HAL") + ", per line");
+    Serial.println("CALW: s-31..s31 (data tap - CLK tap), " + String(per_s) + " PRBS writes of " + String(n) + " bytes per s, " + String(lines) + " line(s), " + String(clk_mhz) + " MHz, fill " + fill_names[fill_mode] + ", per line");
   }
   const uint32_t total = harvested ? per_s * harv_count : per_s; // writes per s
   warmup();
@@ -1892,9 +2311,10 @@ static bool ospi_init()
 {
   __HAL_RCC_OCTOSPIM_CLK_ENABLE();
   __HAL_RCC_OSPI1_CLK_ENABLE();
+  __HAL_RCC_MDMA_CLK_ENABLE(); // u2
 
   hospi.Instance = OCTOSPI1;
-  hospi.Init.FifoThreshold = FIFO_THRESHOLD; // FTF level in bytes (FTHRES = 15)
+  hospi.Init.FifoThreshold = FIFO_THRESHOLD; // FTF level in bytes (FTHRES = FIFO_THRESHOLD - 1)
   hospi.Init.DualQuad = HAL_OSPI_DUALQUAD_DISABLE;
   hospi.Init.MemoryType = HAL_OSPI_MEMTYPE_MICRON;
   hospi.Init.DeviceSize = 32;
@@ -2011,7 +2431,8 @@ static void print_settings()
   if (dly_setting) {
     dly = "y" + String(dly_setting) + " k" + String(dly_tap) + " (tap " + String(dly_tap) + ", unit " + String(dly_setting - 1) + ", not calibrated)";
   }
-  Serial.println("Bus: " + String(lines) + " line(s) DTR, " + String(dummy) + " dummy cycles, DQS " + (use_dqs ? "on" : "off") + ", delay block " + dly + ", warmup " + String(warmup_bytes) + " bytes, write " + (echo_mode ? "echo" : "fox") + ", fill " + (fast_fill ? "32-bit" : "HAL"));
+  Serial.println("Bus: " + String(lines) + " line(s) DTR, " + String(dummy) + " dummy cycles, DQS " + (use_dqs ? "on" : "off") + ", delay block " + dly + ", warmup " + String(warmup_bytes) + " bytes, write " + (echo_mode ? "echo" : "fox") + ", fill " + fill_names[fill_mode]
+                 + (fill_mode >= FILL_MDMA ? String(" (") + burst_names[mdma_burst] + ")" : String("")));
   Serial.println("Loop: " + String(loop_len) + " bytes, seed " + String(loop_seed) + ", only " + String(loop_only) + ", dump " + (loop_dump ? "on" : "off") + ", mode " + mode_names[loop_mode]);
 }
 
@@ -2090,8 +2511,22 @@ static bool poll_commands()
       print_settings();
       break;
     case 'u':
-      fast_fill = v != 0;
-      print_settings();
+      if (v <= FILL_MDMA_QUIET) {
+        fill_mode = v;
+        print_settings();
+      }
+      else {
+        Serial.println("fill mode must be 0 (HAL), 1 (32-bit), 2 (MDMA) or 3 (MDMA, quiet wait)");
+      }
+      break;
+    case 'b':
+      if (v <= 2) {
+        mdma_burst = v;
+        print_settings();
+      }
+      else {
+        Serial.println("MDMA burst must be 0 (single), 1 (SRAM side) or 2 (both sides)");
+      }
       break;
     case 'i':
       set_input_delay(line + 1, false);
