@@ -66,12 +66,12 @@ static void loop_report(uint32_t i, const char* kind, const uint8_t* got, const 
 
 void report_xfer(uint32_t i)
 {
-  uint32_t sr_now = hospi.Instance->SR;
-  Serial.print("ERR " + String(i) + " XFER: HAL error 0x" + String(HAL_OSPI_GetError(&hospi), HEX));
-  if (ospi_fail.step[0]) {
-    const uint32_t sr = ospi_fail.sr;
-    Serial.print(" in " + String(ospi_fail.step) + " after " + String(ospi_fail.ms) + " ms, "
-                 + String(ospi_fail.done) + "/" + String(ospi_fail.len) + " bytes, SR ");
+  uint32_t sr_now = ospi::sr();
+  Serial.print("ERR " + String(i) + " XFER: HAL error 0x" + String(ospi::hal_error(), HEX));
+  if (ospi::last_failure().step[0]) {
+    const uint32_t sr = ospi::last_failure().sr;
+    Serial.print(" in " + String(ospi::last_failure().step) + " after " + String(ospi::last_failure().ms) + " ms, "
+                 + String(ospi::last_failure().done) + "/" + String(ospi::last_failure().len) + " bytes, SR ");
     print_hex32(sr);
     Serial.print(" (BUSY " + String((sr & OCTOSPI_SR_BUSY) ? 1 : 0)
                  + " FLEVEL " + String((sr & OCTOSPI_SR_FLEVEL) >> OCTOSPI_SR_FLEVEL_Pos)
@@ -84,8 +84,8 @@ void report_xfer(uint32_t i)
     Serial.print(" (step unknown)");
   }
   Serial.println();
-  ospi_fail.step = "";
-  HAL_OSPI_Abort(&hospi);
+  ospi::clear_failure();
+  ospi::abort();
 }
 
 // One loopback transfer (m0): loop write, loop read, compare; on a mismatch
@@ -108,7 +108,7 @@ static const char* xfer_loop(uint32_t i, uint32_t n)
   }
   bool ok2 = loop_read(rxbuf2, n);
   if (!ok2) {
-    HAL_OSPI_Abort(&hospi);
+    ospi::abort();
   }
   const char* kind;
   if (ok2 && memcmp(rxbuf2, txbuf, n) == 0) {
@@ -146,10 +146,10 @@ const char* xfer_prbs_read(uint32_t i, uint32_t n, bool quiet)
   uint32_t seed = xfer_seed(i);
   prbs_fill(seed, txbuf, n); // expected
   memset(rxbuf, 0, n);
-  if (!(ospi_cmd(prbs_read_op(), dummy, n, use_dqs, true, seed)
-        && ospi_receive(rxbuf))) {
+  if (!(ospi::command(prbs_read_op(), dummy, n, use_dqs, true, seed)
+        && ospi::receive(rxbuf))) {
     if (quiet) {
-      HAL_OSPI_Abort(&hospi);
+      ospi::abort();
     }
     else {
       report_xfer(i);
@@ -185,8 +185,8 @@ static const char* xfer_prbs_write(uint32_t i, uint32_t n)
 {
   uint32_t seed = xfer_seed(i);
   prbs_fill(seed, txbuf, n); // the padding after n stays 0xFF
-  if (!(ospi_cmd(prbs_write_op(), 0, n + write_pad(), false, true, seed)
-        && ospi_transmit(txbuf))) {
+  if (!(ospi::command(prbs_write_op(), 0, n + write_pad(), false, true, seed)
+        && ospi::transmit(txbuf))) {
     report_xfer(i);
     return "XFER";
   }
@@ -219,7 +219,7 @@ static const char* xfer_prbs_write(uint32_t i, uint32_t n)
     // what the Au stored (a loop read: may have read errors of its own)
     bool ok = loop_read(rxbuf2, n);
     if (!ok) {
-      HAL_OSPI_Abort(&hospi);
+      ospi::abort();
     }
     print_bytes("GOT: ", rxbuf2, n);
     print_bytes("WANT: ", txbuf, n);
@@ -252,7 +252,7 @@ static const char* const* const mode_kinds[] = { kinds_loop, kinds_prbs_read, ki
 //   FIFO: write empty <xfers> (<events>), read full <xfers> (<events>)
 //                              with u1/u2, before END: data phases in which the
 //                              FIFO was seen empty/full = CLK stalls (see
-//                              fifo_empty_events); counts all writes and
+//                              ospi::Stats); counts all writes and
 //                              reads of the run (status reads too)
 //   TIME: write <n> ideal <ns> ns, excess min/avg/max <ns>/<ns>/<ns> ns; read ...
 //                              with u1/u2/u3, before END: data phase timing of
@@ -262,10 +262,9 @@ void loop_run(uint32_t count)
 {
   const uint32_t n = loop_len;
   const char* const* kinds = mode_kinds[loop_mode];
-  Serial.println("LOOP: " + (count ? String(count) : String("until stopped,")) + " transfers of " + String(n) + " bytes, seed " + String(loop_seed) + (loop_only ? ", only transfer " + String(loop_only) : String("")) + ", " + String(lines) + " line(s), mode " + mode_names[loop_mode]);
+  Serial.println("LOOP: " + (count ? String(count) : String("until stopped,")) + " transfers of " + String(n) + " bytes, seed " + String(loop_seed) + (loop_only ? ", only transfer " + String(loop_only) : String("")) + ", " + String(ospi::cfg.lines) + " line(s), mode " + mode_names[loop_mode]);
   warmup();
-  fifo_empty_events = fifo_empty_xfers = fifo_full_events = fifo_full_xfers = 0;
-  time_reset();
+  ospi::reset_stats();
   digitalWrite(LED_RED, LOW);
   uint32_t errors = 0;
   uint32_t per_kind[4] = {};
@@ -312,20 +311,20 @@ void loop_run(uint32_t count)
       Serial.println("PROG " + String(done) + " " + String(errors) + " " + String(now - t0));
     }
   }
-  if (fill_mode != FILL_HAL) {
+  if (ospi::cfg.access != ospi::Access::Hal) {
     auto ns = [](int64_t cyc) { return String((int32_t)(cyc * 1000000000LL / (int64_t)SystemCoreClock)); };
-    auto line = [&](const char* name, const PhaseTime& t) {
+    auto line = [&](const char* name, const ospi::PhaseTime& t) {
       if (t.count == 0) {
         return String(name) + " none";
       }
       return String(name) + " " + String(t.count) + " ideal " + ns(t.ideal) + " ns, excess min/avg/max "
         + ns(t.min) + "/" + ns(t.sum / t.count) + "/" + ns(t.max) + " ns";
     };
-    Serial.println("TIME: " + line("write", time_wr) + "; " + line("read", time_rd));
+    Serial.println("TIME: " + line("write", ospi::stats().wr) + "; " + line("read", ospi::stats().rd));
   }
-  if (fill_mode == FILL_CPU || fill_mode == FILL_MDMA) {
-    Serial.println("FIFO: write empty " + String(fifo_empty_xfers) + " (" + String(fifo_empty_events)
-                   + "), read full " + String(fifo_full_xfers) + " (" + String(fifo_full_events) + ")");
+  if (ospi::cfg.access == ospi::Access::Cpu || ospi::cfg.access == ospi::Access::Mdma) {
+    Serial.println("FIFO: write empty " + String(ospi::stats().fifo_empty_xfers) + " (" + String(ospi::stats().fifo_empty_events)
+                   + "), read full " + String(ospi::stats().fifo_full_xfers) + " (" + String(ospi::stats().fifo_full_events) + ")");
   }
   String end = "END " + String(done) + " " + String(errors);
   for (int k = 0; kinds[k]; k++) {

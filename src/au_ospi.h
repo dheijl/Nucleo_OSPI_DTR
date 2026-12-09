@@ -15,6 +15,11 @@
 // status read         0xC1    0xC4     0xC8
 // set Au input delay  0xD0 (+ tap and line mask, no data)
 
+// The Au's read format (Nucleo commands d<n>, q<n>): dummy cycles before
+// the read data (must equal DUMMY in the Au's alchitry_top.sv, 8) and DQS
+extern uint32_t dummy;
+extern bool use_dqs;
+
 uint8_t write_op();
 uint8_t read_op();
 uint32_t write_pad();

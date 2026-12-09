@@ -16,7 +16,7 @@
 // falling edge after it, so it needs one more cycle after the last data.
 //
 // Serial commands (end with a newline):
-//   f<MHz>   set CLK, e.g. "f50" (whole MHz, 2..MAX_CLK_MHZ)
+//   f<MHz>   set CLK, e.g. "f50" (whole MHz, 2..ospi::MAX_CLK_MHZ)
 //   l<n>     data bus width: l1, l4 or l8 (the instruction is always 1 line)
 //   d<n>     dummy cycles before the read data, 0..31. Must equal DUMMY
 //            in the Au's alchitry_top.sv (8, allowed 2..15; changing it
@@ -34,7 +34,7 @@
 //   u<n>     how the data phase uses the OCTOSPI FIFO: u0 = HAL_OSPI_Transmit
 //            / HAL_OSPI_Receive, a byte at a time (default: slower than the
 //            bus, so CLK stalls between data cycles), u1 = 32-bit accesses
-//            (ospi_transmit / ospi_receive: CLK mostly runs continuously,
+//            (ospi::transmit / ospi::receive: CLK mostly runs continuously,
 //            up to 80 MHz), u2 = MDMA (data phases of 32 bytes and more;
 //            shorter ones as u1), u3 = MDMA, but the CPU doesn't poll during
 //            the first 90 % of the data phase (r<n> then prints no FIFO line,
@@ -47,7 +47,7 @@
 //   a<n>     MDMA writes whose length isn't a multiple of 4 (u2/u3): a0 =
 //            chained byte step for the last 1..3 bytes, a1 = 16-bit
 //            accesses for even lengths, a2 = the CPU writes the first
-//            n % 4 + 16 bytes (default), see mdma_tail_mode
+//            n % 4 + 16 bytes (default), see cfg.mdma_tail in ospi_host.cpp
 //   t        do one transaction now, without waiting for DRQ (scope checks)
 //   ?        print the current settings
 //
@@ -149,7 +149,50 @@
 
 #define DEBUG
 
-// Wiring: see the pin table in ospi_host.cpp; DRQ is a plain GPIO input.
+//
+// AU IS WIRED TO OCTOSPIM PORT 1, mostly on Zio connector CN10 (README.md)
+//
+//    NCS  PG6   CN10-13  AF10
+//    CLK  PF10  CN9-11   AF9   (A5; not PB2, which is DQS)
+//    IO0  PD11  CN10-23  AF9
+//    IO1  PD12  CN10-21  AF9
+//    IO2  PF7   CN9-26   AF10  (or CN11-11; was PE2 / CN9-14, see README.md)
+//    IO3  PD13  CN10-19  AF9
+//    IO4  PE7   CN10-20  AF10
+//    IO5  PE8   CN10-18  AF10
+//    IO6  PE9   CN10-4   AF10
+//    IO7  PE10  CN10-24  AF10
+//    DQS  PB2   CN10-15  AF10  (only needed for q1; pull-down)
+//    DRQ  PE14  CN10-8   GPIO input
+//    GND        CN10-5, 17, 22, 27
+//
+// In 1-line mode IO0 is the controller's output (like MOSI) and IO1 its
+// input (like MISO). In 4-line mode only IO0..IO3 are used.
+//
+// Weak pull-ups on NCS and the data lines keep them defined while nobody
+// drives them (bus turnaround, Au not connected), as the core's pin map does.
+static const ospi::Pin ospi_pins[] = {
+  { GPIOG, GPIO_PIN_6, GPIO_AF10_OCTOSPIM_P1, GPIO_PULLUP }, // NCS
+  { GPIOF, GPIO_PIN_10, GPIO_AF9_OCTOSPIM_P1, GPIO_NOPULL }, // CLK
+  { GPIOD, GPIO_PIN_11, GPIO_AF9_OCTOSPIM_P1, GPIO_PULLUP }, // IO0
+  { GPIOD, GPIO_PIN_12, GPIO_AF9_OCTOSPIM_P1, GPIO_PULLUP }, // IO1
+  { GPIOF, GPIO_PIN_7, GPIO_AF10_OCTOSPIM_P1, GPIO_PULLUP }, // IO2 (PF7; PE2 was late at 100 MHz)
+  { GPIOD, GPIO_PIN_13, GPIO_AF9_OCTOSPIM_P1, GPIO_PULLUP }, // IO3
+  { GPIOE, GPIO_PIN_7, GPIO_AF10_OCTOSPIM_P1, GPIO_PULLUP }, // IO4
+  { GPIOE, GPIO_PIN_8, GPIO_AF10_OCTOSPIM_P1, GPIO_PULLUP }, // IO5
+  { GPIOE, GPIO_PIN_9, GPIO_AF10_OCTOSPIM_P1, GPIO_PULLUP }, // IO6
+  { GPIOE, GPIO_PIN_10, GPIO_AF10_OCTOSPIM_P1, GPIO_PULLUP }, // IO7
+  // DQS: low while the Au doesn't drive it (it does only during read data)
+  { GPIOB, GPIO_PIN_2, GPIO_AF10_OCTOSPIM_P1, GPIO_PULLDOWN }, // DQS
+};
+
+// Bring-up starts slow (README.md, "Bring-up order").
+constexpr uint32_t START_CLK_MHZ = 10;
+
+const char* const fill_names[] = { "HAL", "32-bit", "MDMA", "MDMA, quiet wait" };
+const char* const burst_names[] = { "single", "burst SRAM", "burst SRAM+DR", "burst 8 SRAM+DR" };
+const char* const tail_names[] = { "chained", "16-bit", "CPU head" };
+
 constexpr uint32_t PIN_AU_DRQ = PE14;
 
 const char* tqbf =
@@ -175,12 +218,14 @@ void setup()
   CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
   DWT->LAR = 0xC5ACCE55; // Cortex-M7: unlock the DWT registers
   DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
-  time_reset();
+  ospi::reset_stats();
   if (!prbs_selftest()) {
     Serial.println("PRBS table self-test failed");
     digitalWrite(LED_RED, HIGH);
   }
-  init_pins();
+  if (!ospi::init_pins(ospi_pins, sizeof(ospi_pins) / sizeof(ospi_pins[0]))) {
+    Serial.println("I/O compensation cell not ready");
+  }
   if (!set_clk(START_CLK_MHZ)) {
     Serial.println("OCTOSPI setup failed");
     digitalWrite(LED_RED, HIGH);
@@ -201,9 +246,9 @@ static void transaction()
   size_t count = strlen(tqbf); // 196: even, as octal DTR without DQS needs
   if (need_warmup && warmup_bytes) {
     // throwaway read (see need_warmup); the Au just returns its buffer
-    if (!(ospi_cmd(read_op(), dummy, warmup_bytes, use_dqs)
-          && ospi_receive(rxbuf))) {
-      HAL_OSPI_Abort(&hospi);
+    if (!(ospi::command(read_op(), dummy, warmup_bytes, use_dqs)
+          && ospi::receive(rxbuf))) {
+      ospi::abort();
     }
   }
   need_warmup = false;
@@ -211,22 +256,22 @@ static void transaction()
   memcpy(txbuf, tqbf, count);
   memset(rxbuf, 0, sizeof(rxbuf));
   auto st = micros();
-  bool ok = ospi_cmd(read_op(), dummy, count, use_dqs)
-    && ospi_receive(rxbuf);
+  bool ok = ospi::command(read_op(), dummy, count, use_dqs)
+    && ospi::receive(rxbuf);
   if (ok && echo_mode) {
     memcpy(txbuf, rxbuf, count); // the padding after it stays 0xFF
   }
   ok = ok
-    && ospi_cmd(write_op(), 0, count + write_pad(), false)
-    && ospi_transmit(txbuf);
+    && ospi::command(write_op(), 0, count + write_pad(), false)
+    && ospi::transmit(txbuf);
   auto et = micros();
   digitalToggle(LED_GREEN);
   if (!ok) {
     // 1 = timeout, 2 = transfer, 0x10 = invalid sequence (driver still busy)
-    Serial.println("OCTOSPI transfer failed, HAL error 0x" + String(HAL_OSPI_GetError(&hospi), HEX));
+    Serial.println("OCTOSPI transfer failed, HAL error 0x" + String(ospi::hal_error(), HEX));
     // Without this the driver stays busy after a timeout and refuses every
     // later transfer with error 0x10.
-    HAL_OSPI_Abort(&hospi);
+    ospi::abort();
     digitalWrite(LED_RED, HIGH);
     return;
   }
@@ -247,20 +292,40 @@ static void transaction()
   Serial.println("Elapsed: " + String(tt) + " micros for " + String(2 * count) + " bytes, per byte: " + String((float)tt / (float)(2 * count), 3) + " micros");
 }
 
+// ospi::set_clk, printing what the firmware printed before ospi_host was a
+// library: the range error, a failed HAL_OSPI_Init / HAL_OSPIM_Config, then
+// (unless quiet, and not after a range error) the settings
+bool set_clk(uint32_t mhz, bool quiet)
+{
+  ospi::Status s = ospi::set_clk(mhz);
+  if (s == ospi::Status::BadClock) {
+    Serial.println("CLK must be " + String(ospi::MIN_CLK_MHZ) + ".." + String(ospi::MAX_CLK_MHZ) + " MHz");
+    return false;
+  }
+  if (s == ospi::Status::Init) {
+    Serial.println("HAL_OSPI_Init failed");
+  }
+  else if (s == ospi::Status::IoManager) {
+    Serial.println("HAL_OSPIM_Config failed");
+  }
+  if (!quiet) {
+    print_settings();
+  }
+  return s == ospi::Status::Ok;
+}
+
 // print the current CLK rate and bus settings
 void print_settings()
 {
-  PLL2_ClocksTypeDef pll2;
-  HAL_RCCEx_GetPLL2ClockFreq(&pll2);
-  uint32_t kernel = pll2.PLL2_R_Frequency;
-  uint32_t div = (OCTOSPI1->DCR2 & OCTOSPI_DCR2_PRESCALER) + 1;
-  Serial.println("CLK: requested " + String(clk_mhz) + " MHz, kernel clock " + String(kernel / 1e6, 3) + " MHz / " + String(div) + " = " + String(kernel / div / 1e6, 3) + " MHz");
+  uint32_t kernel = ospi::kernel_hz();
+  uint32_t div = ospi::prescaler();
+  Serial.println("CLK: requested " + String(ospi::cfg.clk_mhz) + " MHz, kernel clock " + String(kernel / 1e6, 3) + " MHz / " + String(div) + " = " + String(kernel / div / 1e6, 3) + " MHz");
   String dly = "bypassed";
-  if (dly_setting) {
-    dly = "y" + String(dly_setting) + " k" + String(dly_tap) + " (tap " + String(dly_tap) + ", unit " + String(dly_setting - 1) + ", not calibrated)";
+  if (ospi::cfg.delay) {
+    dly = "y" + String(ospi::cfg.delay) + " k" + String(ospi::cfg.delay_tap) + " (tap " + String(ospi::cfg.delay_tap) + ", unit " + String(ospi::cfg.delay - 1) + ", not calibrated)";
   }
-  Serial.println("Bus: " + String(lines) + " line(s) DTR, " + String(dummy) + " dummy cycles, DQS " + (use_dqs ? "on" : "off") + ", delay block " + dly + ", warmup " + String(warmup_bytes) + " bytes, write " + (echo_mode ? "echo" : "fox") + ", fill " + fill_names[fill_mode]
-                 + (fill_mode >= FILL_MDMA ? String(" (") + burst_names[mdma_burst] + ", read request " + String(mdma_rd_req) + " bytes, write tail " + tail_names[mdma_tail_mode] + ")" : String("")));
+  Serial.println("Bus: " + String(ospi::cfg.lines) + " line(s) DTR, " + String(dummy) + " dummy cycles, DQS " + (use_dqs ? "on" : "off") + ", delay block " + dly + ", warmup " + String(warmup_bytes) + " bytes, write " + (echo_mode ? "echo" : "fox") + ", fill " + fill_names[(uint32_t)ospi::cfg.access]
+                 + (ospi::cfg.access >= ospi::Access::Mdma ? String(" (") + burst_names[ospi::cfg.mdma_burst] + ", read request " + String(ospi::cfg.mdma_rd_req) + " bytes, write tail " + tail_names[ospi::cfg.mdma_tail] + ")" : String("")));
   Serial.println("Loop: " + String(loop_len) + " bytes, seed " + String(loop_seed) + ", only " + String(loop_only) + ", dump " + (loop_dump ? "on" : "off") + ", mode " + mode_names[loop_mode]);
 }
 
@@ -287,7 +352,7 @@ static bool poll_commands()
       break;
     case 'l':
       if (v == 1 || v == 4 || v == 8) {
-        lines = v;
+        ospi::cfg.lines = v;
         print_settings();
       }
       else {
@@ -309,8 +374,8 @@ static bool poll_commands()
       break;
     case 'k':
       if (v >= 1 && v <= 12) {
-        dly_tap = v;
-        set_clk(clk_mhz); // re-init with the new delay
+        ospi::cfg.delay_tap = v;
+        set_clk(ospi::cfg.clk_mhz); // re-init with the new delay
       }
       else {
         Serial.println("delay block tap must be 1..12");
@@ -318,8 +383,8 @@ static bool poll_commands()
       break;
     case 'y':
       if (v <= 128) {
-        dly_setting = v;
-        set_clk(clk_mhz); // re-init with the new delay
+        ospi::cfg.delay = v;
+        set_clk(ospi::cfg.clk_mhz); // re-init with the new delay
       }
       else {
         Serial.println("delay block setting must be 0..128");
@@ -339,8 +404,8 @@ static bool poll_commands()
       print_settings();
       break;
     case 'u':
-      if (v <= FILL_MDMA_QUIET) {
-        fill_mode = v;
+      if (v <= (uint32_t)ospi::Access::MdmaQuiet) {
+        ospi::cfg.access = (ospi::Access)v;
         print_settings();
       }
       else {
@@ -349,7 +414,7 @@ static bool poll_commands()
       break;
     case 'b':
       if (v <= 3) {
-        mdma_burst = v;
+        ospi::cfg.mdma_burst = v;
         print_settings();
       }
       else {
@@ -358,7 +423,7 @@ static bool poll_commands()
       break;
     case 'a':
       if (v <= 2) {
-        mdma_tail_mode = v;
+        ospi::cfg.mdma_tail = v;
         print_settings();
       }
       else {
@@ -367,7 +432,7 @@ static bool poll_commands()
       break;
     case 'x':
       if (v == 16 || v == 32) {
-        mdma_rd_req = v;
+        ospi::cfg.mdma_rd_req = v;
         print_settings();
       }
       else {

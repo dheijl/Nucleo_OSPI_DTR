@@ -35,22 +35,22 @@ void calibrate(uint32_t per_y, CalSource src)
     per_y = src == CAL_HARVEST ? 100 : 1000;
   }
   const uint32_t n = src == CAL_PATTERN ? PAT_LEN : loop_len;
-  const uint32_t old_y = dly_setting;
+  const uint32_t old_y = ospi::cfg.delay;
   if (src == CAL_HARVEST && harv_count == 0) {
     Serial.println("CAL: no harvested transfers (h<seed>:<i>), y stays " + String(old_y));
     Serial.println("CAL END");
     return;
   }
   if (src == CAL_HARVEST) {
-    Serial.println("CAL: k" + String(dly_tap) + ", y1..y128, " + String(per_y) + " reads of each of " + String(harv_count) + " harvested transfers of " + String(n) + " bytes per y, " + String(lines) + " line(s), " + String(clk_mhz) + " MHz, DQS " + (use_dqs ? "on" : "off"));
+    Serial.println("CAL: k" + String(ospi::cfg.delay_tap) + ", y1..y128, " + String(per_y) + " reads of each of " + String(harv_count) + " harvested transfers of " + String(n) + " bytes per y, " + String(ospi::cfg.lines) + " line(s), " + String(ospi::cfg.clk_mhz) + " MHz, DQS " + (use_dqs ? "on" : "off"));
   }
   else {
-    Serial.println("CAL: k" + String(dly_tap) + ", y1..y128, " + String(per_y) + (pattern ? " pattern" : " PRBS") + " reads of " + String(n) + " bytes per y, " + String(lines) + " line(s), " + String(clk_mhz) + " MHz, DQS " + (use_dqs ? "on" : "off"));
+    Serial.println("CAL: k" + String(ospi::cfg.delay_tap) + ", y1..y128, " + String(per_y) + (pattern ? " pattern" : " PRBS") + " reads of " + String(n) + " bytes per y, " + String(ospi::cfg.lines) + " line(s), " + String(ospi::cfg.clk_mhz) + " MHz, DQS " + (use_dqs ? "on" : "off"));
   }
   if (src == CAL_PATTERN && pat_ctx) {
     Serial.println("CAL: patterns: " + context_desc() + ", in " + String(CTX_VARIANTS) + " random surroundings");
   }
-  if (src == CAL_PATTERN && lines != 8) {
+  if (src == CAL_PATTERN && ospi::cfg.lines != 8) {
     Serial.println("CAL: note: the patterns are made for 8 lines");
   }
   static uint32_t bad[129];
@@ -65,8 +65,8 @@ void calibrate(uint32_t per_y, CalSource src)
       stopped = true;
       break;
     }
-    dly_setting = y;
-    set_clk(clk_mhz, true); // a full OCTOSPI reset, needed after failed reads
+    ospi::cfg.delay = y;
+    set_clk(ospi::cfg.clk_mhz, true); // a full OCTOSPI reset, needed after failed reads
     need_warmup = true;
     warmup();
     uint32_t b = 0, j = 0;
@@ -153,24 +153,24 @@ void calibrate(uint32_t per_y, CalSource src)
     }
   }
   if (stopped || best_len == 0) {
-    dly_setting = old_y;
-    String why = stopped ? String("stopped") : "no clean y at k" + String(dly_tap);
+    ospi::cfg.delay = old_y;
+    String why = stopped ? String("stopped") : "no clean y at k" + String(ospi::cfg.delay_tap);
     Serial.println("CAL: " + why + ", y stays " + String(old_y));
   }
   else {
     uint32_t best_b = best_a + best_len - 1;
-    dly_setting = (best_a + best_b) / 2;
+    ospi::cfg.delay = (best_a + best_b) / 2;
     String note;
     if (best_b == 128) {
-      note = ", the run reaches y128: its real middle may be higher, try k" + String(dly_tap + 1);
+      note = ", the run reaches y128: its real middle may be higher, try k" + String(ospi::cfg.delay_tap + 1);
     }
     else if (best_a == 1) {
       note = ", the run starts at y1: its real middle may be lower";
     }
-    Serial.println("CAL: clean y" + String(best_a) + "..y" + String(best_b) + " (" + String(best_len) + " values) at k" + String(dly_tap) + ", set y" + String(dly_setting) + note);
+    Serial.println("CAL: clean y" + String(best_a) + "..y" + String(best_b) + " (" + String(best_len) + " values) at k" + String(ospi::cfg.delay_tap) + ", set y" + String(ospi::cfg.delay) + note);
   }
   Serial.println("CAL END");
-  set_clk(clk_mhz);
+  set_clk(ospi::cfg.clk_mhz);
   need_warmup = true;
 }
 
@@ -219,16 +219,16 @@ void set_input_delay(const char* arg, bool clk)
 // were on: 8 lines bit n = IOn; 4 lines both nibbles on IO0..IO3; 1 line IO0
 static uint8_t bad_lines(uint8_t bits)
 {
-  if (lines == 8) {
+  if (ospi::cfg.lines == 8) {
     return bits;
   }
-  if (lines == 4) {
+  if (ospi::cfg.lines == 4) {
     return (bits | bits >> 4) & 0x0F;
   }
   return bits ? 0x01 : 0;
 }
 
-uint8_t active_lines() { return lines == 8 ? 0xFF : lines == 4 ? 0x0F : 0x01; }
+uint8_t active_lines() { return ospi::cfg.lines == 8 ? 0xFF : ospi::cfg.lines == 4 ? 0x0F : 0x01; }
 
 // One PRBS write (of the given seed) for the write calibration, then the Au's status. Returns
 // the IO lines with bad bits (0 = clean); a failed transfer, a lost write or
@@ -236,9 +236,9 @@ uint8_t active_lines() { return lines == 8 ? 0xFF : lines == 4 ? 0x0F : 0x01; }
 static uint8_t cal_write(uint32_t seed, uint32_t n)
 {
   prbs_fill(seed, txbuf, n);
-  if (!(ospi_cmd(prbs_write_op(), 0, n + write_pad(), false, true, seed)
-        && ospi_transmit(txbuf))) {
-    HAL_OSPI_Abort(&hospi);
+  if (!(ospi::command(prbs_write_op(), 0, n + write_pad(), false, true, seed)
+        && ospi::transmit(txbuf))) {
+    ospi::abort();
     return active_lines();
   }
   AuStatus st;
@@ -314,10 +314,10 @@ void calibrate_write(uint32_t per_s, bool harvested)
       Serial.println("CALW END");
       return;
     }
-    Serial.println("CALW: s-31..s31 (data tap - CLK tap), " + String(per_s) + " writes of each of " + String(harv_count) + " harvested PRBS transfers of " + String(n) + " bytes per s, " + String(lines) + " line(s), " + String(clk_mhz) + " MHz, fill " + fill_names[fill_mode] + ", per line");
+    Serial.println("CALW: s-31..s31 (data tap - CLK tap), " + String(per_s) + " writes of each of " + String(harv_count) + " harvested PRBS transfers of " + String(n) + " bytes per s, " + String(ospi::cfg.lines) + " line(s), " + String(ospi::cfg.clk_mhz) + " MHz, fill " + fill_names[(uint32_t)ospi::cfg.access] + ", per line");
   }
   else {
-    Serial.println("CALW: s-31..s31 (data tap - CLK tap), " + String(per_s) + " PRBS writes of " + String(n) + " bytes per s, " + String(lines) + " line(s), " + String(clk_mhz) + " MHz, fill " + fill_names[fill_mode] + ", per line");
+    Serial.println("CALW: s-31..s31 (data tap - CLK tap), " + String(per_s) + " PRBS writes of " + String(n) + " bytes per s, " + String(ospi::cfg.lines) + " line(s), " + String(ospi::cfg.clk_mhz) + " MHz, fill " + fill_names[(uint32_t)ospi::cfg.access] + ", per line");
   }
   const uint32_t total = harvested ? per_s * harv_count : per_s; // writes per s
   warmup();

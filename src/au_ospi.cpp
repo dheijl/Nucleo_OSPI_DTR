@@ -2,23 +2,27 @@
 // write padding, loop and status reads, PRBS data, input delay taps.
 
 #include "au_ospi.h"
+#include <string.h>
 
 // warmup() reads into this (it was rxbuf before the split; the data is
 // thrown away)
 static uint8_t warmup_buf[196];
 
+uint32_t dummy = 8; // d<n>: = DUMMY in the Au's alchitry_top.sv
+bool use_dqs = false; // q<n>: sample the read data on the Au's DQS
+
 uint8_t write_op()
 {
-  return lines == 8 ? 0x8E : lines == 4 ? 0x3E : 0x0E;
+  return ospi::cfg.lines == 8 ? 0x8E : ospi::cfg.lines == 4 ? 0x3E : 0x0E;
 }
 uint8_t read_op()
 {
-  return lines == 8 ? 0x8D : lines == 4 ? 0x6D : 0x0D;
+  return ospi::cfg.lines == 8 ? 0x8D : ospi::cfg.lines == 4 ? 0x6D : 0x0D;
 }
 // extra bytes at the end of a write (the Au needs one more CLK cycle)
 uint32_t write_pad()
 {
-  return lines == 8 ? 2 : 1;
+  return ospi::cfg.lines == 8 ? 2 : 1;
 }
 
 // The first transfer after a setup (f, l, d, q, k, y, w) has different read
@@ -39,24 +43,24 @@ uint32_t warmup_bytes = 196; // w<n>
 bool loop_write(uint8_t* data, uint32_t n)
 {
   // data must have write_pad() bytes of 0xFF after n
-  return ospi_cmd(write_op() + 0x10, 0, n + write_pad(), false)
-    && ospi_transmit(data);
+  return ospi::command(write_op() + 0x10, 0, n + write_pad(), false)
+    && ospi::transmit(data);
 }
 
 bool loop_read(uint8_t* data, uint32_t n)
 {
   memset(data, 0, n);
-  return ospi_cmd(read_op() + 0x10, dummy, n, use_dqs)
-    && ospi_receive(data);
+  return ospi::command(read_op() + 0x10, dummy, n, use_dqs)
+    && ospi::receive(data);
 }
 
 // throwaway read after a setup (see need_warmup)
 void warmup()
 {
   if (need_warmup && warmup_bytes) {
-    if (!(ospi_cmd(read_op() + 0x10, dummy, warmup_bytes, use_dqs)
-          && ospi_receive(warmup_buf))) {
-      HAL_OSPI_Abort(&hospi);
+    if (!(ospi::command(read_op() + 0x10, dummy, warmup_bytes, use_dqs)
+          && ospi::receive(warmup_buf))) {
+      ospi::abort();
     }
   }
   need_warmup = false;
@@ -104,9 +108,9 @@ void prbs_fill(uint32_t seed, uint8_t* p, uint32_t n)
   }
 }
 
-uint8_t prbs_write_op() { return 0xA0 | lines; }
-uint8_t prbs_read_op() { return 0xB0 | lines; }
-uint8_t status_op() { return 0xC0 | lines; }
+uint8_t prbs_write_op() { return 0xA0 | ospi::cfg.lines; }
+uint8_t prbs_read_op() { return 0xB0 | ospi::cfg.lines; }
+uint8_t status_op() { return 0xC0 | ospi::cfg.lines; }
 
 
 static uint32_t be32(const uint8_t* p) { return (uint32_t)p[0] << 24 | p[1] << 16 | p[2] << 8 | p[3]; }
@@ -116,10 +120,10 @@ static uint32_t be16(const uint8_t* p) { return p[0] << 8 | p[1]; }
 static bool status_read_raw(uint8_t* b)
 {
   memset(b, 0, STATUS_LEN);
-  bool ok = ospi_cmd(status_op(), dummy, STATUS_LEN, use_dqs)
-    && ospi_receive(b);
+  bool ok = ospi::command(status_op(), dummy, STATUS_LEN, use_dqs)
+    && ospi::receive(b);
   if (!ok) {
-    HAL_OSPI_Abort(&hospi);
+    ospi::abort();
   }
   return ok && b[11] == 0x5A;
 }
@@ -162,9 +166,9 @@ constexpr uint8_t OP_SET_DELAY = 0xD0;
 bool au_set_delay(uint32_t tap, uint8_t mask, bool clk)
 {
   uint32_t addr = (clk ? 1U << 24 : 0) | (uint32_t)mask << 16 | (tap & 31) << 8;
-  bool ok = ospi_cmd(OP_SET_DELAY, 0, 0, false, true, addr);
+  bool ok = ospi::command(OP_SET_DELAY, 0, 0, false, true, addr);
   if (!ok) {
-    HAL_OSPI_Abort(&hospi);
+    ospi::abort();
   }
   return ok;
 }
