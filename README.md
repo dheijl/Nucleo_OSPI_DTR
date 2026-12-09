@@ -169,6 +169,7 @@ order; Macronix mode swaps byte pairs in octal DTR).
 | `m<n>`   | what `r<n>` runs: `m0` loopback (default), `m1` PRBS read only, `m2` PRBS write only, `m3` loopback with the PRBS bytes (no address phase) |
 | `u<n>`   | FIFO access in the data phase: `u0` HAL, a byte at a time (default; CLK stalls between data cycles), `u1` 32-bit, 16 bytes per FIFO check (CLK runs continuously up to 80 MHz; `r<n>` then prints FIFO stall counts, see below), `u2` MDMA (data phases of 32 bytes and more, shorter ones as `u1`; see "u2: MDMA"), `u3` MDMA with a quiet wait (CPU off the bus for 90 % of the data phase) |
 | `b<n>`   | MDMA accesses with `u2`/`u3`: `b0` single 32-bit, `b1` 4-beat bursts on the SRAM side, `b2` 4-beat bursts on both sides, also on `DR` (default; see "u2: MDMA"), `b3` 8-beat bursts on both sides for 32-byte read requests (`x32`), otherwise as `b2` |
+| `a<n>`   | MDMA writes whose length isn't a multiple of 4 (`u2`/`u3`): `a0` chained byte step for the last 1..3 bytes, `a1` 16-bit accesses for even lengths, one block (slower than the bus), `a2` (default) the CPU writes the first n % 4 + 16 bytes, the MDMA the rest (see "Write tail") |
 | `x<n>`   | MDMA bytes per read request with `u2`/`u3`: `x16` (= FIFO threshold) or `x32` (default; see "32-byte read requests") |
 | `c<n>`   | calibrate `y` at the current `k` with n PRBS reads per y (default 1000), see below |
 | `cp<n>`  | the same with 12 crafted buffers (crosstalk, isolated pulses, PRBS7 per line, switching, long runs), stored with loop writes; also counts bad reads per IO line |
@@ -773,6 +774,81 @@ loop transfers each), read avg excess:
   MHz, read full 0, read excess avg 285/365/223 ns (90 MHz max 370 ns),
   write empty 0.2 % / 0.015 % / 32 %. **Reads with a continuous clock up
   to 90 MHz, data correct.**
+
+**Write tail: 16-bit accesses (`a1`):** the
+258-byte loop writes (256 + 2 padding) still ran the FIFO empty before the
+chained tail step in ~30 % of the writes at 90 MHz. Likely cause: during
+the block the FIFO level hovers just above the threshold (each 16-byte
+request refills it just in time), so there is no slack for the MDMA to
+load the linked list item and wait for a new request. Taking the last
+16 + tail bytes in the chained step would not change that (the hand-over
+happens at the same low-slack moment), so instead `a1` writes even lengths
+that aren't a multiple of 4 as one block of 16-bit accesses (8-beat
+half-word bursts, still 16 bytes per request; `DR` takes half-word writes
+as 2 bytes). No second step at all. `a0` is the old chained byte step (and
+still used for odd lengths, `l1`/`l4` padding). Costs twice as many beats
+on `DR`, but within one burst per request. Test: `quicktest_u2.sh` with
+`a0` and `a1` (write empty and write excess at 90 MHz), and the 64/256 vs
+66/258 write excess.
+
+Result 2026-12-09 (100,000 loop transfers, 258-byte writes, `u2 b2 x32`):
+
+| writes          | write empty | write excess avg |
+| --------------- | ----------- | ---------------- |
+| 90 MHz `a0`     | 35.6 %      | 456 ns           |
+| 90 MHz `a1`     | 0.006 %     | **750 ns**       |
+| 75 / 80 MHz `a1`| ~0          | 514 / 610 ns (`a0` 447 / 501) |
+
+`a1` moves the counter to ~0 but costs +67 / +109 / +294 ns at 75/80/90
+MHz: growing with the rate, so a throughput limit. 16-bit bursts to `DR`
+are slower than the bus, CLK pauses all through the write, and the
+`write empty` counter misses it (as `read full` missed the `u1` read
+stalls). Data correct (0 bad). Not usable; `a0` stays the default.
+
+**Write tail: CPU head (`a2`, default since 2026-12-09):** the odd part moves to
+the front instead. Before `DMAEN`, the CPU writes the first n % 4 + 16
+bytes (18 of 258) into the empty FIFO (that write starts the transfer):
+the odd 1..3 bytes as byte/half-word, then 4 words. The MDMA then writes
+the rest (240 bytes) in 32-bit bursts and ends exactly with the last byte:
+no second step, no 16-bit bursts. The 18 bytes plus the 8 instruction
+cycles give the MDMA's first request ~190 ns at 90 MHz. The padding stays
+at the end, where the Au needs it. The `write empty` counter only counts
+after the MDMA's first move, so it can't see a stall right after the
+head; the `TIME:` write excess is the measure (`a0` 90 MHz: 456 ns, a
+256-byte write without tail ~380 ns).
+
+First `a2` run: every write bad, also at 10 MHz, always bytes 10..33. The
+MDMA channel was enabled before the CPU's head writes, and it acts on the
+FIFO threshold request even while `DMAEN` is still 0: after the CPU's
+first 10 bytes it saw 16 bytes free and put its first 16 bytes (data
+18..33) in between, then came the CPU's last 8. Fix: the channel is set up
+before the head but only enabled after it (`mdma_enable`); with 18 bytes
+in the FIFO (14 free) its first request comes once the bus has taken 2.
+(Timing of that broken run, for reference: 90 MHz write excess avg 312 ns.)
+
+With the fix (100,000 loop transfers each, `u2 b2 x32`, 258-byte writes;
+10 MHz 1000 clean first):
+
+| write excess avg | 75 MHz  | 80 MHz  | 90 MHz  |
+| ---------------- | ------- | ------- | ------- |
+| `a0`             | 287 ns  | 389 ns  | 367 ns  |
+| `a0` other runs  | 378-447 | 478-501 | 456-461 |
+| `a2`             | 320 ns  | 301 ns  | 320 ns  |
+
+- 0 bad everywhere; `write empty` 0 with `a2` (`a0`: 0.9 % / 0.01 % /
+  26 %).
+- `a2` is flat over the rates: fixed overhead only, **writes of any even
+  length now run with a continuous clock up to 90 MHz**. `a0` varies
+  from run to run with how often the tail stalls.
+- At 75 MHz `a0` is ~30 ns faster (it rarely stalls there; the CPU's 18
+  bytes cost `a2` a little fixed time). Transfer rate `a2` 54,700/s vs
+  53,400/s at 90 MHz.
+- `a2` is the default now; `quicktest_u2.sh` sets it explicitly.
+- `quicktest_u2.sh` with `b2 x32 a2`: 0 bad in 1M at each of 75/80/90
+  MHz; write excess avg 320 / 301 / 320 ns, read 285 / 347 / 221 ns;
+  write empty 3 / 9 / 0 (a few per million, probably an interrupt between
+  the head and `mdma_enable`; the max excess of ~0.9-1.8 us are such
+  interrupts too).
 
 Also found with the PRBS tests: in octal DTR the OCTOSPI clears address
 bit 0 (RM0468 25.4.8: the start address must be even; here also with DQS

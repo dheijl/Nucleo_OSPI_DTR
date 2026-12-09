@@ -44,6 +44,10 @@
 //            b3 = 8-beat bursts on both sides on 32-byte read requests (x32)
 //   x<n>     bytes per MDMA read request (u2/u3): x16 or x32 (default), see
 //            mdma_rd_req
+//   a<n>     MDMA writes whose length isn't a multiple of 4 (u2/u3): a0 =
+//            chained byte step for the last 1..3 bytes, a1 = 16-bit
+//            accesses for even lengths, a2 = the CPU writes the first
+//            n % 4 + 16 bytes (default), see mdma_tail_mode
 //   t        do one transaction now, without waiting for DRQ (scope checks)
 //   ?        print the current settings
 //
@@ -347,6 +351,33 @@ static const char* const burst_names[] = { "single", "burst SRAM", "burst SRAM+D
 // Writes keep 16 (their FTF only promises 16 free bytes; they don't stall CLK
 // up to 90 MHz anyway).
 static uint32_t mdma_rd_req = 32;
+// a<n>: how an MDMA write (u2/u3) handles a length that isn't a multiple of
+// 4 (the 258-byte loop writes: 256 + 2 bytes padding on l8):
+// a0 = 32-bit accesses for n & ~3 bytes, then a chained second MDMA step
+// (mdma_tail_node) writes the last 1..3 bytes one at a time. At 90 MHz the
+// FIFO ran empty before those in ~30 % of the writes: during the block the
+// FIFO level hovers just above the threshold (each request refills just in
+// time), so there is no slack left for loading the linked list item and a
+// new request.
+// a1 (default) = for even lengths the whole write in one block of 16-bit
+// accesses (8-beat bursts = the same 16 bytes per request), no second step;
+// odd lengths (l1/l4 padding) as a0. Multiples of 4 always use 32-bit.
+// Measured 2026-12-09 (90 MHz, 258 bytes): write empty 35.6 % -> 0.006 %,
+// but write excess avg 456 -> 750 ns (+67 / +109 / +294 ns at 75/80/90
+// MHz): 16-bit bursts to DR are slower than the bus, CLK pauses all
+// through the write and the counter misses it. Not usable.
+// a2 = the CPU writes the first n % 4 + 16 bytes (MDMA_HEAD_BYTES) into
+// the empty FIFO before DMAEN (that starts the transfer), the MDMA the rest
+// in 32-bit bursts, ending with the last byte: no second step, no 16-bit
+// accesses. The head plus the 8 instruction cycles give the MDMA's first
+// request ~190 ns at 90 MHz. The padding stays at the end (the Au needs it
+// there). Measured 2026-12-09 (100,000 loop transfers, 258-byte writes,
+// 0 bad): write excess avg a2 320 / 301 / 320 ns at 75 / 80 / 90 MHz,
+// flat over the rates (no stall), a0 287 / 389 / 367 (and 378-501 in
+// other runs, depending on how often the tail stalls). Default a2.
+static uint32_t mdma_tail_mode = 2;
+static const char* const tail_names[] = { "chained", "16-bit", "CPU head" };
+static constexpr uint32_t MDMA_HEAD_BYTES = 16; // a2: bytes the CPU writes after the n % 4
 // FIFO threshold in bytes (HAL value; the register field FTHRES is one less):
 // FTF = at least this many bytes free (write) / present (read); the u1 loops
 // move this many bytes per SR check. Must be a multiple of 4, at most 32.
@@ -630,7 +661,8 @@ static bool ospi_receive_cpu(uint8_t* data)
 // (mdma_tail_node, single byte writes): when the CPU wrote them after
 // seeing the MDMA done, the FIFO had already run empty at 75 MHz and up
 // (one CLK stall before the last cycle of every 258-byte write, ~250-300
-// ns). A read's last 0..3 bytes are read by the CPU after TC: the bus is
+// ns). That is a0; a1 and a2 (default) avoid the second step
+// (mdma_tail_mode). A read's last 0..3 bytes are read by the CPU after TC: the bus is
 // done by then, so that can't stall CLK.
 // STM32duino turns the D-cache on and mdma_buf is in cacheable AXI SRAM:
 // clean it before a write, invalidate it after a read (whole lines; it is
@@ -647,16 +679,29 @@ struct alignas(32) MdmaNode {
 };
 static MdmaNode mdma_tail_node;
 
+// Enables the channel set up by mdma_start(..., enable false). From then on
+// it acts on the OCTOSPI's FIFO threshold request, even while DMAEN is still
+// 0 (seen with a2, 2026-12-09: with the channel enabled before the CPU's
+// head writes, the MDMA's first 16 bytes landed between them, as soon as
+// the FIFO had 16 bytes free, before DMAEN was set).
+static void mdma_enable()
+{
+  MDMA_CH->CCR |= MDMA_CCR_EN;
+}
+
+// enable false: set up only, mdma_enable starts it.
 // clar: address of the next linked list item, 0 = none; req: bytes per
-// request (buffer transfer, TLEN + 1), 16 or 32
+// request (buffer transfer, TLEN + 1), 16 or 32; size: access size, 2 = 32
+// bits, 1 = 16 bits (a1 writes, see mdma_tail_mode); len must be a multiple
+// of it
 static void mdma_start(uint32_t src, uint32_t dst, uint32_t len, bool to_dr, uint32_t clar = 0,
-                       uint32_t req = FIFO_THRESHOLD)
+                       uint32_t req = FIFO_THRESHOLD, uint32_t size = 2, bool enable = true)
 {
   MDMA_Channel_TypeDef* ch = MDMA_CH;
   ch->CCR = 0; // EN off: the other registers are only writable then
   ch->CIFCR = MDMA_CIFCR_CTEIF | MDMA_CIFCR_CCTCIF | MDMA_CIFCR_CBRTIF
     | MDMA_CIFCR_CBTIF | MDMA_CIFCR_CLTCIF;
-  constexpr uint32_t WORD = 2; // SSIZE, DSIZE, SINCOS, DINCOS: 10 = 32 bits
+  const uint32_t WORD = size; // SSIZE, DSIZE, SINCOS, DINCOS: 10 = 32 bits, 01 = 16
   constexpr uint32_t INC = 2;  // SINC, DINC: 10 = increment (00 = fixed: DR)
   // TRGM 00: one buffer transfer (TLEN + 1 bytes) per request; SWRM 0:
   // hardware request; SBURST/DBURST: single accesses or 4-beat bursts
@@ -667,13 +712,14 @@ static void mdma_start(uint32_t src, uint32_t dst, uint32_t len, bool to_dr, uin
   // 93 % of the transfers (254 bytes) with and without it (2026-12-09).
   uint32_t ctcr = (WORD << MDMA_CTCR_SSIZE_Pos) | (WORD << MDMA_CTCR_DSIZE_Pos)
     | ((req - 1) << MDMA_CTCR_TLEN_Pos) | MDMA_CTCR_BWM;
-  // SBURST/DBURST: 010 = 4 beats (16 bytes), 011 = 8 beats (32 bytes); the
-  // burst must not be larger than TLEN + 1 (RM0468 MDMA_CxTCR), on the fixed
-  // DR address at most 16 beats. The last buffer transfer of a block may be
-  // shorter (e.g. 252 = 15 x 16 + 12): the MDMA handles that (b2 at 254
-  // bytes ran clean).
-  constexpr uint32_t BURST4 = 2, BURST8 = 3;
-  const uint32_t burst = mdma_burst >= 3 && req >= 32 ? BURST8 : BURST4;
+  // SBURST/DBURST: N = 2^N beats; a burst moves 16 bytes (b3 on 32-byte
+  // requests: 32), so 32-bit accesses: 010 = 4 beats (011 = 8), 16-bit:
+  // 011 = 8 beats. The burst must not be larger than TLEN + 1 (RM0468
+  // MDMA_CxTCR), on the fixed DR address at most 16 beats. The last buffer
+  // transfer of a block may be shorter (e.g. 252 = 15 x 16 + 12): the MDMA
+  // handles that (b2 at 254 bytes ran clean).
+  const uint32_t burst_bytes = mdma_burst >= 3 && req >= 32 ? 32 : 16;
+  const uint32_t burst = __builtin_ctz(burst_bytes >> size);
   const uint32_t mem_burst = mdma_burst >= 1 ? burst : 0;
   const uint32_t dr_burst = mdma_burst >= 2 ? burst : 0;
   if (to_dr) {
@@ -695,7 +741,10 @@ static void mdma_start(uint32_t src, uint32_t dst, uint32_t len, bool to_dr, uin
   // SBUS/DBUS 0 = AXI: DR (AHB3, via the AXI bus matrix) and AXI SRAM;
   // only the TCMs need 1
   ch->CTBR = MDMA_REQUEST_OCTOSPI1_FIFO_TH << MDMA_CTBR_TSEL_Pos;
-  ch->CCR = (3U << MDMA_CCR_PL_Pos) | MDMA_CCR_EN; // priority very high
+  ch->CCR = 3U << MDMA_CCR_PL_Pos; // priority very high
+  if (enable) {
+    mdma_enable();
+  }
 }
 
 // Stops the channel (if still running) and the OCTOSPI's DMA requests.
@@ -801,11 +850,19 @@ static bool ospi_transmit_mdma(const uint8_t* data, uint32_t n)
     return false;
   }
   OCTOSPI_TypeDef* o = hospi.Instance;
-  const uint32_t m = n & ~3U; // the first step's part, 32-bit accesses
-  memcpy(mdma_buf, data, n);
-  SCB_CleanDCache_by_Addr((uint32_t*)mdma_buf, (n + 31) & ~31U);
+  const uint32_t r = n & 3U;
+  // a1: an even length that isn't a multiple of 4 goes in 16-bit accesses,
+  // all in one block
+  const bool half = mdma_tail_mode == 1 && r == 2;
+  // a2: the CPU writes the first h = r + 16 bytes, the MDMA the rest (a
+  // multiple of 4, ending with the last byte: no tail step)
+  const uint32_t h = mdma_tail_mode == 2 && r != 0 ? r + MDMA_HEAD_BYTES : 0;
+  // the MDMA's first step: n - h bytes from data + h (a2), else from data
+  const uint32_t m = h ? n - h : half ? n : n & ~3U;
+  memcpy(mdma_buf, data + h, n - h); // mdma_buf stays aligned for 32-bit accesses
+  SCB_CleanDCache_by_Addr((uint32_t*)mdma_buf, (n - h + 31) & ~31U);
   uint32_t clar = 0;
-  if (n > m) {
+  if (!h && n > m) {
     // second step: the last 1..3 bytes, byte accesses (SSIZE, DSIZE,
     // SINCOS 00), source incremented, DR fixed, one buffer transfer of all
     // of them on the next FTF; the MDMA reads this when the first block is done
@@ -826,11 +883,36 @@ static bool ospi_transmit_mdma(const uint8_t* data, uint32_t n)
   MODIFY_REG(o->CR, OCTOSPI_CR_FMODE, 0U); // FMODE 00 = indirect write
   uint32_t t0 = millis();
   const uint32_t ideal = phase_ideal(n, true);
-  mdma_start((uint32_t)mdma_buf, (uint32_t)&o->DR, m, true, clar);
+  // a2: the channel is enabled only after the head is in the FIFO (see
+  // mdma_enable); then 14 bytes are free, so its first request comes once
+  // the bus has taken 2 bytes
+  mdma_start((uint32_t)mdma_buf, (uint32_t)&o->DR, m, true, clar, FIFO_THRESHOLD, half ? 1 : 2, !h);
   // start time before the transfer starts: taken after it, an interrupt in
   // between made the start late (negative excess, seen at 75 MHz)
   const uint32_t start = DWT->CYCCNT;
-  SET_BIT(o->CR, OCTOSPI_CR_DMAEN); // FTF is set (FIFO empty): the MDMA starts, its first word starts the transfer
+  if (h) {
+    // a2 head: into the empty FIFO (32 bytes), so no waiting; the first
+    // write starts the transfer. The r odd bytes first, then 16 as words.
+    uint32_t k = 0;
+    if (r & 1U) {
+      *(__IO uint8_t*)&o->DR = data[k++];
+    }
+    if (r & 2U) {
+      uint16_t hw;
+      memcpy(&hw, data + k, 2); // little-endian: byte k goes out first
+      *(__IO uint16_t*)&o->DR = hw;
+      k += 2;
+    }
+    for (; k < h; k += 4) {
+      uint32_t w;
+      memcpy(&w, data + k, 4);
+      *(__IO uint32_t*)&o->DR = w;
+    }
+  }
+  SET_BIT(o->CR, OCTOSPI_CR_DMAEN); // FTF is set: the MDMA starts (a0/a1: its first word starts the transfer)
+  if (h) {
+    mdma_enable();
+  }
   mdma_quiet_wait(start, ideal);
   bool stalled = false, seen = false;
   // the stall counter's "moved < len" also holds in the second step (its
@@ -2459,7 +2541,7 @@ static void print_settings()
     dly = "y" + String(dly_setting) + " k" + String(dly_tap) + " (tap " + String(dly_tap) + ", unit " + String(dly_setting - 1) + ", not calibrated)";
   }
   Serial.println("Bus: " + String(lines) + " line(s) DTR, " + String(dummy) + " dummy cycles, DQS " + (use_dqs ? "on" : "off") + ", delay block " + dly + ", warmup " + String(warmup_bytes) + " bytes, write " + (echo_mode ? "echo" : "fox") + ", fill " + fill_names[fill_mode]
-                 + (fill_mode >= FILL_MDMA ? String(" (") + burst_names[mdma_burst] + ", read request " + String(mdma_rd_req) + " bytes)" : String("")));
+                 + (fill_mode >= FILL_MDMA ? String(" (") + burst_names[mdma_burst] + ", read request " + String(mdma_rd_req) + " bytes, write tail " + tail_names[mdma_tail_mode] + ")" : String("")));
   Serial.println("Loop: " + String(loop_len) + " bytes, seed " + String(loop_seed) + ", only " + String(loop_only) + ", dump " + (loop_dump ? "on" : "off") + ", mode " + mode_names[loop_mode]);
 }
 
@@ -2553,6 +2635,15 @@ static bool poll_commands()
       }
       else {
         Serial.println("MDMA burst must be 0 (single), 1 (SRAM side), 2 (both sides) or 3 (8 beats on x32 reads)");
+      }
+      break;
+    case 'a':
+      if (v <= 2) {
+        mdma_tail_mode = v;
+        print_settings();
+      }
+      else {
+        Serial.println("MDMA write tail must be 0 (chained byte step), 1 (16-bit accesses for even lengths) or 2 (CPU writes the head)");
       }
       break;
     case 'x':
