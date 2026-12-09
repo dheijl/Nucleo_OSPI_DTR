@@ -300,6 +300,17 @@ static bool echo_mode = false;
 // HAL_OSPI_Receive (one byte per access, with a timeout check per byte),
 // u1 = 32-bit accesses (see ospi_transmit / ospi_receive)
 static bool fast_fill = false;
+// FIFO threshold in bytes (HAL value; the register field FTHRES is one less):
+// FTF = at least this many bytes free (write) / present (read); the u1 loops
+// move this many bytes per SR check. Must be a multiple of 4, at most 32.
+static constexpr uint32_t FIFO_THRESHOLD = 16;
+// u1 stall indicators, from the SR value the loops read anyway (r<n> resets
+// and prints them): FLEVEL 0 seen while a write still has bytes to queue
+// (FIFO empty: CLK stops, or is about to), FLEVEL 32 seen during a read
+// (FIFO full: CLK stopped). Sampled once per 16-byte chunk, so a short
+// empty/full between two polls can be missed.
+static uint32_t fifo_empty_events, fifo_empty_xfers;
+static uint32_t fifo_full_events, fifo_full_xfers;
 
 static void init_pins();
 static bool set_clk(uint32_t mhz, bool quiet = false);
@@ -326,9 +337,12 @@ static void print_hex32(uint32_t x);
 // when the FIFO runs empty the OCTOSPI stops CLK until the software writes
 // more (RM0468 25.4.8 / 25.4.13). HAL_OSPI_Transmit writes one byte at a
 // time, slower than the bus sends them, so CLK stalls during the data phase.
-// u1 writes 32-bit words while the FIFO has room for 4 bytes (FTHRES = 4),
-// then the last 0..3 bytes one at a time, the same sequence as the HAL
-// otherwise (FMODE indirect write, wait for TC, clear it, state READY).
+// u1 waits for FTF (at least FIFO_THRESHOLD = 16 bytes free), then writes
+// 16 bytes as four 32-bit words without reading SR in between (one slow
+// peripheral read per 16 bytes instead of per 4); the last chunk may be
+// shorter, its last 0..3 bytes go one at a time. Otherwise the same
+// sequence as the HAL (FMODE indirect write, wait for TC, clear it, state
+// READY).
 static bool ospi_transmit(const uint8_t* data)
 {
   if (!fast_fill) {
@@ -348,8 +362,10 @@ static bool ospi_transmit(const uint8_t* data)
   MODIFY_REG(o->CR, OCTOSPI_CR_FMODE, 0U); // FMODE 00 = indirect write
   uint32_t t0 = millis();
   uint32_t k = 0;
+  bool empty_seen = false;
   while (k < n) {
-    if (!(o->SR & OCTOSPI_SR_FTF)) {
+    uint32_t sr = o->SR;
+    if (!(sr & OCTOSPI_SR_FTF)) {
       if (millis() - t0 > OSPI_TIMEOUT_MS) {
         note_fail("write: FIFO wait", k, n, t0);
         hospi.ErrorCode = HAL_OSPI_ERROR_TIMEOUT;
@@ -357,17 +373,24 @@ static bool ospi_transmit(const uint8_t* data)
       }
       continue;
     }
-    if (n - k >= 4) {
+    if (k > 0 && (sr & OCTOSPI_SR_FLEVEL) == 0) { // k 0: not started yet
+      fifo_empty_events++;
+      empty_seen = true;
+    }
+    // FTF: at least FIFO_THRESHOLD bytes free, so a whole chunk (or the
+    // shorter rest) fits without looking at SR again
+    uint32_t end = k + (n - k < FIFO_THRESHOLD ? n - k : FIFO_THRESHOLD);
+    while (end - k >= 4) {
       uint32_t w;
       memcpy(&w, data + k, 4); // little-endian: byte k goes out first
       *(__IO uint32_t*)&o->DR = w;
       k += 4;
     }
-    else {
-      *(__IO uint8_t*)&o->DR = data[k];
-      k++;
+    while (k < end) {
+      *(__IO uint8_t*)&o->DR = data[k++];
     }
   }
+  fifo_empty_xfers += empty_seen;
   while (!(o->SR & OCTOSPI_SR_TCF)) {
     if (millis() - t0 > OSPI_TIMEOUT_MS) {
       note_fail("write: TC wait", k, n, t0);
@@ -384,8 +407,10 @@ static bool ospi_transmit(const uint8_t* data)
 // length (DLR + 1) bytes into data. As for writes: when the FIFO is full
 // the OCTOSPI stops CLK until the software reads, and HAL_OSPI_Receive
 // reads one byte at a time, so after the first 32 bytes (the FIFO) CLK
-// stalls during the data phase. u1 reads 32-bit words while the FIFO holds
-// at least 4 bytes, then the last 0..3 bytes one at a time; otherwise the
+// stalls during the data phase. u1 waits for FTF (at least FIFO_THRESHOLD
+// = 16 bytes in the FIFO) and reads them as four 32-bit words; the last
+// 0..15 bytes are read after TCF (all received, and fewer than 32 bytes
+// cannot fill the FIFO), words first, then 0..3 single bytes. Otherwise the
 // same sequence as the HAL (FMODE indirect read, start by rewriting AR or
 // IR, wait for TC, clear it, state READY).
 static bool ospi_receive(uint8_t* data)
@@ -414,22 +439,39 @@ static bool ospi_receive(uint8_t* data)
   }
   uint32_t t0 = millis();
   uint32_t k = 0;
+  bool full_seen = false;
   while (k < n) {
     uint32_t sr = o->SR;
-    if (n - k >= 4 && (sr & OCTOSPI_SR_FTF)) {
+    uint32_t left = n - k, chunk;
+    if (left >= FIFO_THRESHOLD && (sr & OCTOSPI_SR_FTF)) {
+      chunk = FIFO_THRESHOLD; // FTF: at least FIFO_THRESHOLD bytes in the FIFO
+      if ((sr & OCTOSPI_SR_FLEVEL) >> OCTOSPI_SR_FLEVEL_Pos >= 32) {
+        fifo_full_events++;
+        full_seen = true;
+      }
+    }
+    else if (left < FIFO_THRESHOLD && (sr & OCTOSPI_SR_TCF)) {
+      chunk = left; // all received, the rest is in the FIFO (< 16 bytes: no stall)
+    }
+    else {
+      if (millis() - t0 > OSPI_TIMEOUT_MS) {
+        note_fail("read: FIFO wait", k, n, t0);
+        hospi.ErrorCode = HAL_OSPI_ERROR_TIMEOUT;
+        return false;
+      }
+      continue;
+    }
+    uint32_t end = k + chunk;
+    while (end - k >= 4) {
       uint32_t w = *(__IO uint32_t*)&o->DR;
       memcpy(data + k, &w, 4); // little-endian: the first byte received is byte k
       k += 4;
     }
-    else if (n - k < 4 && (sr & (OCTOSPI_SR_FTF | OCTOSPI_SR_TCF))) {
+    while (k < end) {
       data[k++] = *(__IO uint8_t*)&o->DR;
     }
-    else if (millis() - t0 > OSPI_TIMEOUT_MS) {
-      note_fail("read: FIFO wait", k, n, t0);
-      hospi.ErrorCode = HAL_OSPI_ERROR_TIMEOUT;
-      return false;
-    }
   }
+  fifo_full_xfers += full_seen;
   while (!(o->SR & OCTOSPI_SR_TCF)) {
     if (millis() - t0 > OSPI_TIMEOUT_MS) {
       note_fail("read: TC wait", k, n, t0);
@@ -986,6 +1028,11 @@ static const char* const* const mode_kinds[] = { kinds_loop, kinds_prbs_read, ki
 //   SEED: sent <hex>, the Au got <hex>   after a SEED error
 //   GOT:/WANT:[/AGAIN:] <hex>   with v1, after each ERR line
 //   PROG <done> <errors> <ms>  about once a second
+//   FIFO: write empty <xfers> (<events>), read full <xfers> (<events>)
+//                              with u1, before END: data phases in which the
+//                              FIFO was seen empty/full = CLK stalls (see
+//                              fifo_empty_events); counts all writes and
+//                              reads of the run (status reads too)
 //   END <done> <errors> <kind> <n> ... ms <ms>[ stopped]   (the mode's kinds, lower case)
 static void loop_run(uint32_t count)
 {
@@ -993,6 +1040,7 @@ static void loop_run(uint32_t count)
   const char* const* kinds = mode_kinds[loop_mode];
   Serial.println("LOOP: " + (count ? String(count) : String("until stopped,")) + " transfers of " + String(n) + " bytes, seed " + String(loop_seed) + (loop_only ? ", only transfer " + String(loop_only) : String("")) + ", " + String(lines) + " line(s), mode " + mode_names[loop_mode]);
   warmup();
+  fifo_empty_events = fifo_empty_xfers = fifo_full_events = fifo_full_xfers = 0;
   digitalWrite(LED_RED, LOW);
   uint32_t errors = 0;
   uint32_t per_kind[4] = {};
@@ -1038,6 +1086,10 @@ static void loop_run(uint32_t count)
       digitalToggle(LED_GREEN);
       Serial.println("PROG " + String(done) + " " + String(errors) + " " + String(now - t0));
     }
+  }
+  if (fast_fill) {
+    Serial.println("FIFO: write empty " + String(fifo_empty_xfers) + " (" + String(fifo_empty_events)
+                   + "), read full " + String(fifo_full_xfers) + " (" + String(fifo_full_events) + ")");
   }
   String end = "END " + String(done) + " " + String(errors);
   for (int k = 0; kinds[k]; k++) {
@@ -1842,7 +1894,7 @@ static bool ospi_init()
   __HAL_RCC_OSPI1_CLK_ENABLE();
 
   hospi.Instance = OCTOSPI1;
-  hospi.Init.FifoThreshold = 4;
+  hospi.Init.FifoThreshold = FIFO_THRESHOLD; // FTF level in bytes (FTHRES = 15)
   hospi.Init.DualQuad = HAL_OSPI_DUALQUAD_DISABLE;
   hospi.Init.MemoryType = HAL_OSPI_MEMTYPE_MICRON;
   hospi.Init.DeviceSize = 32;

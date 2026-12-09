@@ -167,7 +167,7 @@ order; Macronix mode swaps byte pairs in octal DTR).
 | `o<n>`   | `r<n>` repeats transfer n (its data, and seed in `m1`/`m2`) on every iteration; `o0` off (default) |
 | `v<n>`   | `v1`: hex of the data after each loopback error          |
 | `m<n>`   | what `r<n>` runs: `m0` loopback (default), `m1` PRBS read only, `m2` PRBS write only, `m3` loopback with the PRBS bytes (no address phase) |
-| `u<n>`   | FIFO access in the data phase: `u0` HAL, a byte at a time (default; CLK stalls between data cycles), `u1` 32-bit (CLK runs continuously) |
+| `u<n>`   | FIFO access in the data phase: `u0` HAL, a byte at a time (default; CLK stalls between data cycles), `u1` 32-bit, 16 bytes per FIFO check (CLK runs continuously up to 80 MHz; `r<n>` then prints FIFO stall counts, see below) |
 | `c<n>`   | calibrate `y` at the current `k` with n PRBS reads per y (default 1000), see below |
 | `cp<n>`  | the same with 12 crafted buffers (crosstalk, isolated pulses, PRBS7 per line, switching, long runs), stored with loop writes; also counts bad reads per IO line |
 | `g<L>`, `g<b>:<a>[:<k>[:<hex>]]` | `cp<n>` reads the real bytes around the IO1 crosstalk failure (seed 1 transfer 4366010 byte 171) instead: ±L, or b before and a after, byte 171+k inverted or only the lines in the hex mask flipped; `g0` off (default) |
@@ -499,6 +499,68 @@ Reads have the delay block; the Au samples writes with a fixed IDELAY
 (next step, not done: make it adjustable and calibrate writes with PRBS
 writes). With `u1` the CPU limits the throughput to about 20-23 MB/s one
 way; the full bus rate would need DMA (MDMA).
+
+### FIFO threshold 16 and stall counters (2026-12-09)
+
+`u1` first polled `SR` for FTF before every 32-bit word (FIFO threshold
+4 bytes). Polling `SR` is a slow peripheral read through the AXI-AHB
+bridge, so now the threshold is 16 bytes (`FIFO_THRESHOLD`, HAL
+`FifoThreshold`; the register field FTHRES is one less) and `u1` moves 16
+bytes, four 32-bit words, per FTF:
+
+- write: FTF = at least 16 bytes free, then 4 words go to `DR` without
+  looking at `SR` again; the last chunk may be shorter (its last 0..3 bytes
+  one at a time).
+- read: FTF = at least 16 bytes in the FIFO, read as 4 words; the last
+  0..15 bytes are read after TCF (all received; fewer than 16 bytes can't
+  fill the FIFO, so no stall).
+
+The threshold also applies to `u0`: the HAL still moves one byte at a time,
+but its stall pattern differs from the threshold-4 results above (writes
+keep at most ~17 bytes queued, short reads wait for TCF).
+
+With `u1`, `r<n>` also counts stalls, from the `SR` value the loops read
+anyway (no extra peripheral access), and prints before `END`:
+
+```
+FIFO: write empty <transfers> (<polls>), read full <transfers> (<polls>)
+```
+
+write empty = FLEVEL 0 seen while a write still had bytes to queue (CLK
+stops, or is about to); read full = FLEVEL 32 seen during a read (CLK
+stopped). `<transfers>` = data phases with at least one, `<polls>` = all
+polls that saw it. Sampled once per 16-byte chunk, so a short empty/full
+between two polls can be missed. Counts every write and read of the run
+(also second reads after errors and status reads). `loop_test.py` prints
+the line as `Nucleo FIFO: ...`.
+
+Results, 100,000 loop transfers of 256 bytes (setup C, recommended
+settings, see the Au README):
+
+| CLK    | write empty   | read full       | transfers/s |
+| ------ | ------------- | --------------- | ----------- |
+| 80 MHz | 86 (0.09 %)   | 121 (0.12 %)    | 63,735      |
+| 90 MHz | 108 (0.1 %)   | 53,691 (54 %)   | 63,694      |
+
+- **Writes keep up at 90 MHz.** A write to `DR` is posted (the CPU does
+  not wait for it); per 16 bytes only the `SR` read blocks.
+- **Reads keep up at 80 MHz, not at 90.** A read from `DR` blocks until the
+  value is back: 5 blocking reads (`SR` + 4 `DR`) per 16 bytes take about
+  90-100 ns, between the bus's 100 ns (80 MHz) and 89 ns (90 MHz) per 16
+  bytes. At 90 MHz CLK pauses briefly in about half the read data phases
+  (~1.4 times each).
+- The ~0.1 % left at 80 MHz (and in the 90 MHz writes) is one poll per
+  affected transfer: interrupts (SysTick, USB serial) delaying the loop,
+  not the loop being too slow. Disabling interrupts during the data phase
+  would remove it (not done).
+- So the 80 MHz results (with `u1`) had a continuously running clock in
+  both directions; at 90 MHz only the writes did, reads and loop runs had
+  short pauses that give the lines time to settle (the 90 MHz read margins
+  may be a little optimistic). The CPU can't read `DR` faster; reads at
+  90 MHz and above with a continuous clock need MDMA.
+- The transfer rate (~64,000/s, 16 MB/s each way) is the same at 75, 80 and
+  90 MHz: per-transfer overhead (command setup, DRQ, TC, data generation and
+  compare) dominates; the two data phases are ~2.8 us of ~15.6 us at 90 MHz.
 
 Also found with the PRBS tests: in octal DTR the OCTOSPI clears address
 bit 0 (RM0468 25.4.8: the start address must be even; here also with DQS
