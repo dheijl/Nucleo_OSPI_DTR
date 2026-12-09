@@ -5,7 +5,7 @@
 
 // bytes per transfer (n<n>): at most MAX_LEN; the buffers also hold the
 // write padding. The loop modes (m0, m3, ch<n>) are limited to
-// au::LOOP_MAX (the Au's receive buffer), PRBS reads/writes are not.
+// au::LOOP_MAX (the Au's loop buffer, = MAX_LEN now), PRBS reads/writes are not.
 constexpr uint32_t MAX_LEN = 4096;
 constexpr uint32_t BUF_LEN = MAX_LEN + au::MAX_PAD;
 extern uint8_t txbuf[BUF_LEN];

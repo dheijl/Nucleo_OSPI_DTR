@@ -174,7 +174,7 @@ order; Macronix mode swaps byte pairs in octal DTR).
 | `t`      | one transaction now, without DRQ (scope checks)          |
 | `?`      | print CLK and bus settings                               |
 | `r<n>`   | loopback test: n transfers (`r0` until stopped), see below |
-| `n<n>`   | bytes per transfer, even, 2..4096 (default 256); loop transfers (`m0`, `m3`, `ch<n>`) at most 256, the Au's receive buffer (`r<n>` refuses: `LOOP: refused`, `END ... refused`) |
+| `n<n>`   | bytes per transfer, even, 2..4096 (default 256); loop transfers (`m0`, `m3`, `ch<n>`) too since the Au's 4 KB loop buffer (2026-12-09; `au::LOOP_MAX`; with an older Au bitstream loop reads wrap at 256) |
 | `z<n>`   | loopback data seed (default 1)                           |
 | `o<n>`   | `r<n>` repeats transfer n (its data, and seed in `m1`/`m2`) on every iteration; `o0` off (default) |
 | `v<n>`   | `v1`: hex of the data after each loopback error          |
@@ -875,8 +875,10 @@ on), so the PRBS seeds are always even.
 `n<n>` takes 2..4096 bytes since 2026-12-09 (`MAX_LEN`). Only the PRBS
 modes use that (`m1`, `m2`, `c<n>`, `cw<n>`, `cwh<n>`): the Au checks PRBS
 writes of any length up to 64 KB and sends PRBS reads of any length, but
-its loop buffer is 256 bytes (`au::LOOP_MAX`), so `m0`/`m3` and `ch<n>`
-refuse longer transfers (`LOOP: refused`, `END ... refused`). Changes
+its loop buffer was 256 bytes then (`au::LOOP_MAX`), so `m0`/`m3` and
+`ch<n>` refused longer transfers (`LOOP: refused`, `END ... refused`).
+Later the same day the Au got a 4 KB loop buffer (block RAM, see its
+README) and `au::LOOP_MAX` became 4096: all modes take 4096 bytes. Changes
 for it:
 
 - `MDMA_BUF_LEN` 4096 + 32: at 4096 a 4096-byte write plus its 2 padding

@@ -30,9 +30,11 @@ namespace au {
 
 constexpr uint32_t MAX_PAD = 2;      // the most write_pad() returns
 constexpr uint32_t WARMUP_MAX = 196; // the most warmup bytes
-// the Au's receive buffer: loop reads return at most this many bytes of the
-// last (loop) write; PRBS reads and writes have no such limit
-constexpr uint32_t LOOP_MAX = 256;
+// the Au's loop buffer: loop reads return at most this many bytes of the
+// last write (beyond it they wrap around); PRBS reads and writes have no
+// such limit. 4096 since the Au design of 2026-12-09 (block RAM; before:
+// 256, an older bitstream wraps loop reads at 256)
+constexpr uint32_t LOOP_MAX = 4096;
 
 struct Config {
   // dummy cycles before read data: must equal DUMMY in the Au's
@@ -60,7 +62,8 @@ void request_warmup();
 void warmup(bool loop = true);
 
 // Normal read / write: the Au returns its transmit buffer (then 0xFF), and
-// stores a write in its receive buffer (at most LOOP_MAX bytes) and echoes it on
+// stores a write in its receive buffer (256 bytes; the loop buffer gets
+// LOOP_MAX) and echoes it on
 // its serial port.
 bool read(uint8_t* data, uint32_t n);
 bool write(const uint8_t* data, uint32_t n);

@@ -43,7 +43,7 @@ static bool longest_clean(int32_t lo, int32_t hi, F bad, int32_t& a, int32_t& b)
 //   CAL: clean y<a>..y<b> (<w> values) at k<k>, set y<c>[, note]
 //   CAL: no clean y at k<k>, y stays <y>  |  CAL: stopped, y stays <y>
 //   CAL: no harvested transfers (h<seed>:<i>), y stays <y>
-//   CAL: harvested transfers are replayed with loop reads, at most 256 bytes ...
+//   CAL: harvested transfers are replayed with loop reads, at most LOOP_MAX bytes ...
 //   CAL END
 // followed by the CLK:/Bus:/Loop: settings lines.
 void calibrate(uint32_t per_y, CalSource src)

@@ -54,7 +54,8 @@
 //            per second and a summary (see loop_run for the format).
 //   n<n>     bytes per transfer of r<n> and the calibrations, even,
 //            2..MAX_LEN (4096; default 256); loopback (m0, m3, ch<n>) at
-//            most au::LOOP_MAX (256, the Au's receive buffer)
+//            most au::LOOP_MAX (4096, the Au's loop buffer; 256 with an
+//            Au bitstream older than 2026-12-09)
 //   z<n>     seed for the loopback data (default 1); transfer i of a run
 //            gets the same data for the same seed and length
 //   o<n>     r<n> repeats transfer n (its data, and its seed in m1/m2)
