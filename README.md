@@ -168,7 +168,8 @@ order; Macronix mode swaps byte pairs in octal DTR).
 | `v<n>`   | `v1`: hex of the data after each loopback error          |
 | `m<n>`   | what `r<n>` runs: `m0` loopback (default), `m1` PRBS read only, `m2` PRBS write only, `m3` loopback with the PRBS bytes (no address phase) |
 | `u<n>`   | FIFO access in the data phase: `u0` HAL, a byte at a time (default; CLK stalls between data cycles), `u1` 32-bit, 16 bytes per FIFO check (CLK runs continuously up to 80 MHz; `r<n>` then prints FIFO stall counts, see below), `u2` MDMA (data phases of 32 bytes and more, shorter ones as `u1`; see "u2: MDMA"), `u3` MDMA with a quiet wait (CPU off the bus for 90 % of the data phase) |
-| `b<n>`   | MDMA accesses with `u2`/`u3`: `b0` single 32-bit, `b1` 4-beat bursts on the SRAM side, `b2` 4-beat bursts on both sides, also on `DR` (default; see "u2: MDMA") |
+| `b<n>`   | MDMA accesses with `u2`/`u3`: `b0` single 32-bit, `b1` 4-beat bursts on the SRAM side, `b2` 4-beat bursts on both sides, also on `DR` (default; see "u2: MDMA"), `b3` 8-beat bursts on both sides for 32-byte read requests (`x32`), otherwise as `b2` |
+| `x<n>`   | MDMA bytes per read request with `u2`/`u3`: `x16` (= FIFO threshold) or `x32` (default; see "32-byte read requests") |
 | `c<n>`   | calibrate `y` at the current `k` with n PRBS reads per y (default 1000), see below |
 | `cp<n>`  | the same with 12 crafted buffers (crosstalk, isolated pulses, PRBS7 per line, switching, long runs), stored with loop writes; also counts bad reads per IO line |
 | `g<L>`, `g<b>:<a>[:<k>[:<hex>]]` | `cp<n>` reads the real bytes around the IO1 crosstalk failure (seed 1 transfer 4366010 byte 171) instead: ±L, or b before and a after, byte 171+k inverted or only the lines in the hex mask flipped; `g0` off (default) |
@@ -722,6 +723,56 @@ phases of 32+ bytes; stall time = 254-byte minus 62-byte excess):
   to 90 MHz (apart from the end-of-write stall in ~30 % of 258-byte
   writes at 90), reads up to 75 MHz, ~1 CLK cycle pause per 16 bytes at
   80-90 MHz.
+
+**32-byte read requests (`x32`, default since 2026-12-09):** the step between
+75 and 80 MHz points at a fixed cost per MDMA request, so `x32` lets each
+request (still raised at FTF, 16 bytes present) move 32 bytes: half as
+many requests per read. When the MDMA reads `DR` before the second 16
+bytes have arrived, the OCTOSPI holds that bus access until they have
+(RM0468, `OCTOSPI_DR`: "the read operation is stalled until enough data is
+present or until the transfer is complete"), so the data stays correct;
+the MDMA simply waits in the bus access instead of between requests.
+`b2` does a 32-byte request as two 4-beat bursts, `b3` as one 8-beat burst
+(allowed: the burst is not larger than the request, and at most 16 beats
+on the fixed `DR` address). Writes keep 16-byte requests: they already run
+continuously to 90 MHz. Test: the length test above at 80 and 90 MHz,
+`u3` with `x16 b2` / `x32 b2` / `x32 b3`; a read 254-62 difference near 0
+means continuous CLK.
+
+Result 2026-12-09 (setup C, recommended settings per rate, `u3`, 100,000
+loop transfers each), read avg excess:
+
+| read avg excess  | 62 bytes | 254 bytes | difference |
+| ---------------- | -------- | --------- | ---------- |
+| 80 MHz `x16 b2`  | 281 ns   | 441 ns    | +160       |
+| 80 MHz `x32 b2`  | 296 ns   | 296 ns    | **0**      |
+| 80 MHz `x32 b3`  | 296 ns   | 312 ns    | +16        |
+| 90 MHz `x16 b2`  | 292 ns   | 469 ns    | +177       |
+| 90 MHz `x32 b2`  | 281 ns   | 247 ns    | **-34**    |
+| 90 MHz `x32 b3`  | 281 ns   | 285 ns    | +4         |
+
+- **With `x32` the reads run with a continuous clock at 80 and 90 MHz**:
+  a 254-byte read costs no more over its ideal time than a 62-byte one.
+  The -34 ns at 90 MHz is within the spread of the fixed overhead (the
+  62-byte read ends in a short 28-byte request).
+- So the cost was per request (latency from FTF to the first `DR` read),
+  not `DR` read throughput: the "~165 MB/s at most" explanation in the
+  length test above was wrong.
+- `b2` (two 4-beat bursts per request) is as good as or better than `b3`
+  (one 8-beat burst), probably because the first 4-beat burst can start
+  with 16 bytes present. `b2` stays the default.
+- Writes unchanged (still 16-byte requests), as expected.
+- These runs didn't show the bad counts (filtered out by the `grep`); the
+  data check is `quicktest_u2.sh` with the new default.
+- `quicktest_u2.sh` (still `x32 b3` from the length test, settings persist
+  on the Nucleo; the script now sets `b2,x32` explicitly): 0 bad in 1M at
+  each of 75/80/90 MHz, read full 0, 90 MHz read excess avg 225 ns (below
+  75 MHz's 345). Write empty 0.64 % / 0.013 % / 27 % at 75/80/90: the
+  known end-of-write stall of the 258-byte writes (tail bytes).
+- Again with `b2,x32` (the defaults): 0 bad in 1M at each of 75/80/90
+  MHz, read full 0, read excess avg 285/365/223 ns (90 MHz max 370 ns),
+  write empty 0.2 % / 0.015 % / 32 %. **Reads with a continuous clock up
+  to 90 MHz, data correct.**
 
 Also found with the PRBS tests: in octal DTR the OCTOSPI clears address
 bit 0 (RM0468 25.4.8: the start address must be even; here also with DQS

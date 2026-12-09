@@ -40,7 +40,10 @@
 //            the first 90 % of the data phase (r<n> then prints no FIFO line,
 //            only the TIME line, see PhaseTime)
 //   b<n>     MDMA accesses (u2/u3): b0 = single 32-bit accesses, b1 =
-//            4-beat bursts on the SRAM side, b2 = also on DR (default)
+//            4-beat bursts on the SRAM side, b2 = also on DR (default),
+//            b3 = 8-beat bursts on both sides on 32-byte read requests (x32)
+//   x<n>     bytes per MDMA read request (u2/u3): x16 or x32 (default), see
+//            mdma_rd_req
 //   t        do one transaction now, without waiting for DRQ (scope checks)
 //   ?        print the current settings
 //
@@ -327,8 +330,23 @@ static MDMA_Channel_TypeDef* const MDMA_CH = MDMA_Channel0;
 // falls behind on reads (the DR accesses are the slow part; b1 doesn't
 // help), b2 cuts ~450 ns per data phase and keeps up at 90 MHz; data
 // correct with the fixed-address bursts.
+// b3 = 8-beat bursts on both sides where the request moves 32 bytes (reads
+// with x32), elsewhere as b2.
 static uint32_t mdma_burst = 2;
-static const char* const burst_names[] = { "single", "burst SRAM", "burst SRAM+DR" };
+static const char* const burst_names[] = { "single", "burst SRAM", "burst SRAM+DR", "burst 8 SRAM+DR" };
+// x<n>: bytes the MDMA moves per read request (TLEN + 1): x16 = the FIFO
+// threshold, x32 (default) = two thresholds' worth per request, halving the
+// per-request overhead that stalled CLK on x16 reads above 75 MHz (~1 CLK
+// cycle per request). Measured 2026-12-09 (u3 b2, 254 minus 62 bytes read
+// excess): x16 +160 / +177 ns at 80 / 90 MHz, x32 0 / -34 ns, so reads keep
+// CLK running at 90 MHz; b3 (one 8-beat burst) +16 / +4, so b2 stays. The request
+// still comes at FTF (16 bytes present): when the MDMA reads DR before the
+// other 16 have arrived, the OCTOSPI holds the bus access until they have
+// (RM0468 OCTOSPI_DR: "the read operation is stalled until enough data is
+// present or until the transfer is complete"), so the data stays correct.
+// Writes keep 16 (their FTF only promises 16 free bytes; they don't stall CLK
+// up to 90 MHz anyway).
+static uint32_t mdma_rd_req = 32;
 // FIFO threshold in bytes (HAL value; the register field FTHRES is one less):
 // FTF = at least this many bytes free (write) / present (read); the u1 loops
 // move this many bytes per SR check. Must be a multiple of 4, at most 32.
@@ -586,7 +604,8 @@ static bool ospi_receive_cpu(uint8_t* data)
 // ------------------------------------------------------------- u2: MDMA
 // The MDMA moves the data between mdma_buf and DR on the OCTOSPI's FIFO
 // threshold request (MDMA_REQUEST_OCTOSPI1_FIFO_TH): each request starts
-// one buffer transfer of FIFO_THRESHOLD bytes in 32-bit single accesses,
+// one buffer transfer of FIFO_THRESHOLD bytes (reads: mdma_rd_req, x<n>),
+// in 32-bit single accesses or bursts (b<n>),
 // the same chunk the u1 loops move per FTF (FTF: at least that many bytes
 // free on a write, present on a read; at the end of a read also set for
 // fewer, so the last chunk may be shorter). The registers are set directly
@@ -628,8 +647,10 @@ struct alignas(32) MdmaNode {
 };
 static MdmaNode mdma_tail_node;
 
-// clar: address of the next linked list item, 0 = none
-static void mdma_start(uint32_t src, uint32_t dst, uint32_t len, bool to_dr, uint32_t clar = 0)
+// clar: address of the next linked list item, 0 = none; req: bytes per
+// request (buffer transfer, TLEN + 1), 16 or 32
+static void mdma_start(uint32_t src, uint32_t dst, uint32_t len, bool to_dr, uint32_t clar = 0,
+                       uint32_t req = FIFO_THRESHOLD)
 {
   MDMA_Channel_TypeDef* ch = MDMA_CH;
   ch->CCR = 0; // EN off: the other registers are only writable then
@@ -645,10 +666,16 @@ static void mdma_start(uint32_t src, uint32_t dst, uint32_t len, bool to_dr, uin
   // though there it made no difference: 90 MHz writes ran the FIFO empty in
   // 93 % of the transfers (254 bytes) with and without it (2026-12-09).
   uint32_t ctcr = (WORD << MDMA_CTCR_SSIZE_Pos) | (WORD << MDMA_CTCR_DSIZE_Pos)
-    | ((FIFO_THRESHOLD - 1) << MDMA_CTCR_TLEN_Pos) | MDMA_CTCR_BWM;
-  constexpr uint32_t BURST4 = 2; // SBURST/DBURST: 010 = 4 beats (16 bytes = TLEN + 1)
-  const uint32_t mem_burst = mdma_burst >= 1 ? BURST4 : 0;
-  const uint32_t dr_burst = mdma_burst >= 2 ? BURST4 : 0;
+    | ((req - 1) << MDMA_CTCR_TLEN_Pos) | MDMA_CTCR_BWM;
+  // SBURST/DBURST: 010 = 4 beats (16 bytes), 011 = 8 beats (32 bytes); the
+  // burst must not be larger than TLEN + 1 (RM0468 MDMA_CxTCR), on the fixed
+  // DR address at most 16 beats. The last buffer transfer of a block may be
+  // shorter (e.g. 252 = 15 x 16 + 12): the MDMA handles that (b2 at 254
+  // bytes ran clean).
+  constexpr uint32_t BURST4 = 2, BURST8 = 3;
+  const uint32_t burst = mdma_burst >= 3 && req >= 32 ? BURST8 : BURST4;
+  const uint32_t mem_burst = mdma_burst >= 1 ? burst : 0;
+  const uint32_t dr_burst = mdma_burst >= 2 ? burst : 0;
   if (to_dr) {
     ctcr |= (INC << MDMA_CTCR_SINC_Pos) | (WORD << MDMA_CTCR_SINCOS_Pos)
       | (mem_burst << MDMA_CTCR_SBURST_Pos) | (dr_burst << MDMA_CTCR_DBURST_Pos);
@@ -840,7 +867,7 @@ static bool ospi_receive_mdma(uint8_t* data, uint32_t n)
   uint32_t ar = o->AR, ir = o->IR;
   MODIFY_REG(o->CR, OCTOSPI_CR_FMODE, OCTOSPI_CR_FMODE_0); // 01 = indirect read
   const uint32_t ideal = phase_ideal(n, false);
-  mdma_start((uint32_t)&o->DR, (uint32_t)mdma_buf, m, false);
+  mdma_start((uint32_t)&o->DR, (uint32_t)mdma_buf, m, false, 0, mdma_rd_req);
   SET_BIT(o->CR, OCTOSPI_CR_DMAEN);
   const uint32_t start = DWT->CYCCNT; // before the start (see ospi_transmit_mdma)
   if (o->CCR & OCTOSPI_CCR_ADMODE) {
@@ -2432,7 +2459,7 @@ static void print_settings()
     dly = "y" + String(dly_setting) + " k" + String(dly_tap) + " (tap " + String(dly_tap) + ", unit " + String(dly_setting - 1) + ", not calibrated)";
   }
   Serial.println("Bus: " + String(lines) + " line(s) DTR, " + String(dummy) + " dummy cycles, DQS " + (use_dqs ? "on" : "off") + ", delay block " + dly + ", warmup " + String(warmup_bytes) + " bytes, write " + (echo_mode ? "echo" : "fox") + ", fill " + fill_names[fill_mode]
-                 + (fill_mode >= FILL_MDMA ? String(" (") + burst_names[mdma_burst] + ")" : String("")));
+                 + (fill_mode >= FILL_MDMA ? String(" (") + burst_names[mdma_burst] + ", read request " + String(mdma_rd_req) + " bytes)" : String("")));
   Serial.println("Loop: " + String(loop_len) + " bytes, seed " + String(loop_seed) + ", only " + String(loop_only) + ", dump " + (loop_dump ? "on" : "off") + ", mode " + mode_names[loop_mode]);
 }
 
@@ -2520,12 +2547,21 @@ static bool poll_commands()
       }
       break;
     case 'b':
-      if (v <= 2) {
+      if (v <= 3) {
         mdma_burst = v;
         print_settings();
       }
       else {
-        Serial.println("MDMA burst must be 0 (single), 1 (SRAM side) or 2 (both sides)");
+        Serial.println("MDMA burst must be 0 (single), 1 (SRAM side), 2 (both sides) or 3 (8 beats on x32 reads)");
+      }
+      break;
+    case 'x':
+      if (v == 16 || v == 32) {
+        mdma_rd_req = v;
+        print_settings();
+      }
+      else {
+        Serial.println("MDMA read request must be 16 or 32 bytes");
       }
       break;
     case 'i':
