@@ -26,11 +26,21 @@ void loop_data(uint32_t seed, uint32_t i, uint8_t* p, uint32_t n)
   if (s == 0) {
     s = 1;
   }
-  for (uint32_t k = 0; k < n; k += 4) {
+  // byte b of each word is s >> 8b, i.e. the word stored little-endian:
+  // whole words in one store (the byte stores took 3.7 us per 256 bytes,
+  // STEPS: fill, 2026-12-09), the last 1..3 bytes one at a time
+  uint32_t k = 0;
+  for (; k + 4 <= n; k += 4) {
     s ^= s << 13;
     s ^= s >> 17;
     s ^= s << 5;
-    for (uint32_t b = 0; b < 4 && k + b < n; b++) {
+    memcpy(p + k, &s, 4);
+  }
+  if (k < n) {
+    s ^= s << 13;
+    s ^= s >> 17;
+    s ^= s << 5;
+    for (uint32_t b = 0; k + b < n; b++) {
       p[k + b] = s >> (8 * b);
     }
   }

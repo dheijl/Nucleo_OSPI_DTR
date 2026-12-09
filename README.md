@@ -1027,6 +1027,13 @@ built and checked in `au::prbs_init`), instead of 4 dependent byte steps.
   ns), ~70,000 transfers/s instead of ~53,000. Per transfer at 80 MHz
   14.2 us: bus 9.9 (command etc. 2.6 for the two commands, write pre 1.4,
   read post 1.0), `loop_data` fill 3.7 (still byte stores), check 0.5.
+- `loop_data` with word stores (same bytes: checked on the PC against the
+  old code for every length 1..4100): fill 3.7 -> 0.8 us, 11.4 us per
+  transfer at 80 MHz, **~87,000 transfers/s** (75 / 80 / 90 MHz: 85,600 /
+  87,200 / 90,700), 0 bad in 1,000,000 each, TIME unchanged. What is left
+  per 256-byte loop transfer is mostly the bus calls (10 us: two commands
+  2.6, write pre 1.4, the two data phases 4.1, read post 1.0, the rest
+  waiting for TC / MDMA).
 
 ## Long runs at 80 MHz (2026-12-07)
 
