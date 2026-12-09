@@ -42,6 +42,38 @@ static constexpr uint32_t MDMA_MIN_LEN = 32;
 // (4096 + 2 bytes; a whole number of cache lines).
 static constexpr uint32_t MDMA_BUF_LEN = 4096 + 32;
 alignas(32) static uint8_t mdma_buf[MDMA_BUF_LEN];
+
+// Copies into / out of mdma_buf, 16 bytes per loop: newlib-nano's memcpy
+// (the STM32duino default, size-optimised) copies a byte at a time, 26 us
+// for 4 KB at 550 MHz (STEPS: pre / post, 2026-12-09). The other side may
+// be unaligned (a2 writes start at data + n % 4 + 16): the Cortex-M7 does
+// unaligned word loads/stores on normal memory, the 4-byte memcpy compiles
+// to one. no-tree-loop-distribute-patterns: else GCC may turn the loop
+// back into a memcpy call.
+#define NO_LIBCALL __attribute__((optimize("no-tree-loop-distribute-patterns")))
+NO_LIBCALL static void copy_fast(uint8_t* dst, const uint8_t* src, uint32_t n)
+{
+  uint32_t k = 0;
+  for (; k + 16 <= n; k += 16) {
+    uint32_t a, b, c, d;
+    memcpy(&a, src + k, 4);
+    memcpy(&b, src + k + 4, 4);
+    memcpy(&c, src + k + 8, 4);
+    memcpy(&d, src + k + 12, 4);
+    memcpy(dst + k, &a, 4);
+    memcpy(dst + k + 4, &b, 4);
+    memcpy(dst + k + 8, &c, 4);
+    memcpy(dst + k + 12, &d, 4);
+  }
+  for (; k + 4 <= n; k += 4) {
+    uint32_t a;
+    memcpy(&a, src + k, 4);
+    memcpy(dst + k, &a, 4);
+  }
+  for (; k < n; k++) {
+    dst[k] = src[k];
+  }
+}
 static MDMA_Channel_TypeDef* const MDMA_CH = MDMA_Channel0;
 // cfg.mdma_burst (b<n> in Nucleo_OSPI_DTR): MDMA accesses per 16-byte
 // request: b0 = 4 single 32-bit accesses on both sides, b1 = one 4-beat
@@ -108,7 +140,7 @@ void reset_stats()
 {
   stat.fifo_empty_events = stat.fifo_empty_xfers = 0;
   stat.fifo_full_events = stat.fifo_full_xfers = 0;
-  stat.wr = stat.rd = { 0, 0, INT32_MAX, INT32_MIN, 0 };
+  stat.wr = stat.rd = { 0, 0, INT32_MAX, INT32_MIN, 0, 0, 0 };
 }
 
 const Stats& stats() { return stat; }
@@ -167,7 +199,8 @@ bool transmit(const uint8_t* data)
 }
 
 static uint32_t phase_ideal(uint32_t n, bool write);
-static void phase_record(PhaseTime& t, uint32_t start, uint32_t end, uint32_t ideal);
+static void phase_record(PhaseTime& t, uint32_t entry, uint32_t start, uint32_t end, uint32_t ideal);
+static void phase_post(PhaseTime& t, uint32_t end);
 
 // u1 also records the TIME: data phase timing (PhaseTime), for data phases
 // of MDMA_MIN_LEN bytes and more, as u2/u3 do, so the three can be compared
@@ -178,6 +211,7 @@ static bool ospi_transmit_cpu(const uint8_t* data)
     note_fail("write: state not CMD_CFG", 0, 0, HAL_GetTick());
     return false;
   }
+  const uint32_t entry = DWT->CYCCNT;
   OCTOSPI_TypeDef* o = hospi.Instance;
   uint32_t n = o->DLR + 1;
   const uint32_t ideal = phase_ideal(n, true);
@@ -221,11 +255,15 @@ static bool ospi_transmit_cpu(const uint8_t* data)
       return false;
     }
   }
+  const uint32_t end = DWT->CYCCNT;
   if (n >= MDMA_MIN_LEN) {
-    phase_record(stat.wr, start, DWT->CYCCNT, ideal);
+    phase_record(stat.wr, entry, start, end, ideal);
   }
   o->FCR = OCTOSPI_FCR_CTCF;
   hospi.State = HAL_OSPI_STATE_READY;
+  if (n >= MDMA_MIN_LEN) {
+    phase_post(stat.wr, end);
+  }
   return true;
 }
 
@@ -266,6 +304,7 @@ static bool ospi_receive_cpu(uint8_t* data)
     note_fail("read: state not CMD_CFG", 0, 0, HAL_GetTick());
     return false;
   }
+  const uint32_t entry = DWT->CYCCNT;
   OCTOSPI_TypeDef* o = hospi.Instance;
   uint32_t n = o->DLR + 1;
   uint32_t ar = o->AR, ir = o->IR;
@@ -326,11 +365,15 @@ static bool ospi_receive_cpu(uint8_t* data)
       return false;
     }
   }
+  const uint32_t end = tc_seen ? t_tc : DWT->CYCCNT;
   if (n >= MDMA_MIN_LEN) {
-    phase_record(stat.rd, start, tc_seen ? t_tc : DWT->CYCCNT, ideal);
+    phase_record(stat.rd, entry, start, end, ideal);
   }
   o->FCR = OCTOSPI_FCR_CTCF;
   hospi.State = HAL_OSPI_STATE_READY;
+  if (n >= MDMA_MIN_LEN) {
+    phase_post(stat.rd, end);
+  }
   return true;
 }
 
@@ -521,15 +564,23 @@ static uint32_t phase_ideal(uint32_t n, bool write)
   return (uint32_t)((uint64_t)clk_cycles * SystemCoreClock / (cfg.clk_mhz * 1000000ULL));
 }
 
+// entry: DWT time when the data phase code was entered (PhaseTime::pre);
 // end: DWT time when TCF was seen (the bus is done)
-static void phase_record(PhaseTime& t, uint32_t start, uint32_t end, uint32_t ideal)
+static void phase_record(PhaseTime& t, uint32_t entry, uint32_t start, uint32_t end, uint32_t ideal)
 {
   int32_t ex = (int32_t)(end - start) - (int32_t)ideal;
+  t.pre += start - entry;
   t.count++;
   t.sum += ex;
   t.min = ex < t.min ? ex : t.min;
   t.max = ex > t.max ? ex : t.max;
   t.ideal = ideal;
+}
+
+// PhaseTime::post: from end (TCF seen) to now, just before the return
+static void phase_post(PhaseTime& t, uint32_t end)
+{
+  t.post += DWT->CYCCNT - end;
 }
 
 // u3: before polling anything, spin on the DWT cycle counter (inside the
@@ -551,6 +602,7 @@ static bool ospi_transmit_mdma(const uint8_t* data, uint32_t n)
     note_fail("write: state not CMD_CFG", 0, 0, HAL_GetTick());
     return false;
   }
+  const uint32_t entry = DWT->CYCCNT;
   OCTOSPI_TypeDef* o = hospi.Instance;
   const uint32_t r = n & 3U;
   // a1: an even length that isn't a multiple of 4 goes in 16-bit accesses,
@@ -561,7 +613,7 @@ static bool ospi_transmit_mdma(const uint8_t* data, uint32_t n)
   const uint32_t h = cfg.mdma_tail == 2 && r != 0 ? r + MDMA_HEAD_BYTES : 0;
   // the MDMA's first step: n - h bytes from data + h (a2), else from data
   const uint32_t m = h ? n - h : half ? n : n & ~3U;
-  memcpy(mdma_buf, data + h, n - h); // mdma_buf stays aligned for 32-bit accesses
+  copy_fast(mdma_buf, data + h, n - h); // mdma_buf stays aligned for 32-bit accesses
   SCB_CleanDCache_by_Addr((uint32_t*)mdma_buf, (n - h + 31) & ~31U);
   uint32_t clar = 0;
   if (!h && n > m) {
@@ -633,10 +685,12 @@ static bool ospi_transmit_mdma(const uint8_t* data, uint32_t n)
       return false;
     }
   }
-  phase_record(stat.wr, start, DWT->CYCCNT, ideal);
+  const uint32_t end = DWT->CYCCNT;
+  phase_record(stat.wr, entry, start, end, ideal);
   mdma_stop();
   o->FCR = OCTOSPI_FCR_CTCF;
   hospi.State = HAL_OSPI_STATE_READY;
+  phase_post(stat.wr, end);
   return true;
 }
 
@@ -646,6 +700,7 @@ static bool ospi_receive_mdma(uint8_t* data, uint32_t n)
     note_fail("read: state not CMD_CFG", 0, 0, HAL_GetTick());
     return false;
   }
+  const uint32_t entry = DWT->CYCCNT;
   OCTOSPI_TypeDef* o = hospi.Instance;
   const uint32_t m = n & ~3U; // the MDMA's part
   uint32_t ar = o->AR, ir = o->IR;
@@ -677,8 +732,9 @@ static bool ospi_receive_mdma(uint8_t* data, uint32_t n)
       ok = false;
     }
   }
+  const uint32_t end = tc_seen ? t_tc : DWT->CYCCNT;
   if (ok) {
-    phase_record(stat.rd, start, tc_seen ? t_tc : DWT->CYCCNT, ideal);
+    phase_record(stat.rd, entry, start, end, ideal);
   }
   mdma_stop(); // before the CPU reads the last bytes: FTF is still set for them
   if (!ok) {
@@ -688,9 +744,10 @@ static bool ospi_receive_mdma(uint8_t* data, uint32_t n)
     data[k] = *(__IO uint8_t*)&o->DR;
   }
   SCB_InvalidateDCache_by_Addr((uint32_t*)mdma_buf, (m + 31) & ~31U);
-  memcpy(data, mdma_buf, m);
+  copy_fast(data, mdma_buf, m);
   o->FCR = OCTOSPI_FCR_CTCF;
   hospi.State = HAL_OSPI_STATE_READY;
+  phase_post(stat.rd, end);
   return true;
 }
 

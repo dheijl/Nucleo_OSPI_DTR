@@ -76,6 +76,8 @@ bool loop_read(uint8_t* data, uint32_t n);
 // (false: the table is wrong); prbs_fill needs it.
 bool prbs_init();
 void prbs_fill(uint32_t seed, uint8_t* p, uint32_t n);
+// p[0..n) == the PRBS of seed, generated on the fly (no buffer, no memcmp)
+bool prbs_equal(uint32_t seed, const uint8_t* p, uint32_t n);
 // A seed the bus and the Au can use: even (in octal DTR the OCTOSPI clears
 // address bit 0, RM0468 25.4.8, also with DQS on), and not in the top 64 KB
 // (with DEVSIZE 32 an address + length past 0xFFFFFFFF is an invalid

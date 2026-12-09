@@ -5,6 +5,7 @@
 #include "ospi_host.h"
 #include "test_data.h"
 #include "console.h"
+#include "fastmem.h"
 
 uint8_t txbuf[BUF_LEN];
 uint8_t rxbuf[BUF_LEN];
@@ -15,6 +16,20 @@ const char* const mode_names[] = { "loop", "PRBS read", "PRBS write", "loop with
 
 // the kinds' names in the ERR lines (index: Kind)
 static const char* const kind_names[] = { "", "READ", "WRITE", "READ2", "SEED", "STATUS", "XFER" };
+
+// Per-step CPU time of the r<n> transfers (DWT cycles, sums over the run;
+// see the STEPS: line in loop_run). Also summed during the calibrations
+// (they use the same functions), but only r<n> resets and prints them.
+struct StepSums {
+  uint64_t fill;   // test data: PRBS or loopback data (expected or to send)
+  uint64_t clear;  // memset of the receive buffer
+  uint64_t bus;    // the au:: calls of the transfer itself (command + data phase)
+  uint64_t check;  // memcmp
+  uint64_t status; // m2: the Au's status read(s)
+  uint64_t total;  // the whole iteration of loop_run
+};
+static StepSums steps;
+static inline uint32_t cyc() { return DWT->CYCCNT; }
 
 uint32_t xfer_seed(uint32_t i)
 {
@@ -90,17 +105,26 @@ void report_xfer(uint32_t i)
 // mismatch a second read tells READ / WRITE / READ2 apart (see loop_run).
 static Kind xfer_loop(uint32_t i, uint32_t n)
 {
+  uint32_t t = cyc();
   if (run_cfg.mode == MODE_LOOP_PRBS) {
     au::prbs_fill(xfer_seed(i), txbuf, n); // the bytes m2 would send
   }
   else {
     loop_data(run_cfg.seed, i, txbuf, n);
   }
-  if (!(au::loop_write(txbuf, n) && au::loop_read(rxbuf, n))) {
+  uint32_t t2 = cyc();
+  steps.fill += t2 - t;
+  // loop_read clears rxbuf itself: counted as bus time here
+  const bool ok = au::loop_write(txbuf, n) && au::loop_read(rxbuf, n);
+  t = cyc();
+  steps.bus += t - t2;
+  if (!ok) {
     report_xfer(i);
     return Kind::Xfer;
   }
-  if (memcmp(rxbuf, txbuf, n) == 0) {
+  const bool same = fast_equal(rxbuf, txbuf, n);
+  steps.check += cyc() - t;
+  if (same) {
     return Kind::None;
   }
   bool ok2 = au::loop_read(rxbuf2, n);
@@ -141,9 +165,16 @@ static void report_seed(uint32_t sent, uint32_t got)
 Kind xfer_prbs_read(uint32_t i, uint32_t n, bool quiet)
 {
   uint32_t seed = xfer_seed(i);
-  au::prbs_fill(seed, txbuf, n); // expected
-  memset(rxbuf, 0, n);
-  if (!au::prbs_read(seed, rxbuf, n)) {
+  // the expected data is generated while comparing (prbs_equal); txbuf
+  // only gets it for an error report (fill stays 0 when all is well)
+  uint32_t t2 = cyc();
+  fast_zero(rxbuf, n);
+  uint32_t t = cyc();
+  steps.clear += t - t2;
+  const bool ok = au::prbs_read(seed, rxbuf, n);
+  t2 = cyc();
+  steps.bus += t2 - t;
+  if (!ok) {
     if (quiet) {
       ospi::abort();
     }
@@ -152,12 +183,15 @@ Kind xfer_prbs_read(uint32_t i, uint32_t n, bool quiet)
     }
     return Kind::Xfer;
   }
-  if (memcmp(rxbuf, txbuf, n) == 0) {
+  const bool same = au::prbs_equal(seed, rxbuf, n);
+  steps.check += cyc() - t2;
+  if (same) {
     return Kind::None;
   }
   if (quiet) {
     return Kind::Read;
   }
+  au::prbs_fill(seed, txbuf, n); // expected, for loop_report and the dump
   au::AuStatus st;
   bool st_ok = au::read_status(st, true);
   const Kind kind = st_ok && st.seed != seed ? Kind::Seed : Kind::Read;
@@ -174,11 +208,19 @@ Kind xfer_prbs_read(uint32_t i, uint32_t n, bool quiet)
 
 WriteCheck prbs_write_checked(uint32_t seed, uint32_t n, au::AuStatus& st)
 {
+  uint32_t t = cyc();
   au::prbs_fill(seed, txbuf, n); // the padding after n stays 0xFF
-  if (!au::prbs_write(seed, txbuf, n)) {
+  uint32_t t2 = cyc();
+  steps.fill += t2 - t;
+  const bool ok = au::prbs_write(seed, txbuf, n);
+  t = cyc();
+  steps.bus += t - t2;
+  if (!ok) {
     return WriteCheck::Xfer;
   }
-  if (au::read_status(st, false) && st.seed == seed && st.cnt == n && st.bad == 0) {
+  const bool good = au::read_status(st, false) && st.seed == seed && st.cnt == n && st.bad == 0;
+  steps.status += cyc() - t;
+  if (good) {
     return WriteCheck::Ok;
   }
   // something looks wrong: only believe a status that reads the same twice
@@ -241,6 +283,33 @@ static const Kind kinds_prbs_read[] = { Kind::Read, Kind::Seed, Kind::Xfer, Kind
 static const Kind kinds_prbs_write[] = { Kind::Write, Kind::Seed, Kind::Status, Kind::Xfer, Kind::None };
 static const Kind* const mode_kinds[] = { kinds_loop, kinds_prbs_read, kinds_prbs_write, kinds_loop };
 
+// STEPS: line (see loop_run): averages per transfer, in ns
+static void print_steps(uint32_t done)
+{
+  if (done == 0) {
+    return;
+  }
+  auto ns = [&](uint64_t cyc) { return String((uint32_t)(cyc / done * 1000000000ULL / SystemCoreClock)); };
+  const ospi::Stats& s = ospi::stats();
+  // the data phase calls' parts: pre + (ideal + excess) + post
+  auto parts = [&](const ospi::PhaseTime& t) {
+    return (uint64_t)(t.pre + t.post + t.sum + (int64_t)t.ideal * t.count);
+  };
+  const uint64_t inside = parts(s.wr) + parts(s.rd);
+  const uint64_t other = steps.total - steps.fill - steps.clear - steps.bus - steps.check - steps.status;
+  String line = "STEPS: avg per transfer, ns: total " + ns(steps.total) + " = fill " + ns(steps.fill) + " + clear "
+    + ns(steps.clear) + " + bus " + ns(steps.bus) + " + check " + ns(steps.check) + " + status " + ns(steps.status)
+    + " + other " + ns(other);
+  auto part = [&](const char* name, const ospi::PhaseTime& t) -> String {
+    if (t.count == 0) {
+      return String("");
+    }
+    return String("; ") + name + " pre " + ns(t.pre) + " phase " + ns(t.sum + (int64_t)t.ideal * t.count) + " post " + ns(t.post);
+  };
+  line += "; bus = command etc. " + ns(steps.bus > inside ? steps.bus - inside : 0) + part("write", s.wr) + part("read", s.rd);
+  Serial.println(line);
+}
+
 // TIME: and FIFO: lines (see loop_run)
 static void print_stats()
 {
@@ -286,6 +355,13 @@ static void print_stats()
 //   TIME: write <n> ideal <ns> ns, excess min/avg/max <ns>/<ns>/<ns> ns; read ...
 //                              with u1/u2/u3, before END: data phase timing of
 //                              data phases of 32+ bytes (see ospi::PhaseTime)
+//   STEPS: avg per transfer, ns: total <t> = fill <f> + clear <c> + bus <b> + check <k> + status <s> + other <o>;
+//          bus = command etc. <c>; write pre <p> phase <x> post <q>; read pre <p> phase <x> post <q>
+//                              before END: where the CPU time of a transfer goes
+//                              (DWT; steps per StepSums; pre/phase/post per
+//                              ospi::PhaseTime, data phases of 32+ bytes, averaged over all
+//                              transfers; "command etc." = the bus calls minus those;
+//                              status reads are under status, not bus)
 //   END <done> <errors> <kind> <n> ... ms <ms>[ stopped]   (the mode's kinds, lower case)
 // A loopback mode (m0, m3) with n<n> above au::LOOP_MAX doesn't run:
 //   LOOP: refused: ...  and  END 0 0 <kind> 0 ... ms 0 refused
@@ -309,6 +385,7 @@ void loop_run(uint32_t count)
   Serial.println("LOOP: " + (count ? String(count) : String("until stopped,")) + " transfers of " + String(n) + " bytes, seed " + String(run_cfg.seed) + (run_cfg.only ? ", only transfer " + String(run_cfg.only) : String("")) + ", " + String(ospi::cfg.lines) + " line(s), mode " + mode_names[run_cfg.mode]);
   au::warmup();
   ospi::reset_stats();
+  steps = {};
   digitalWrite(LED_RED, LOW);
   uint32_t errors = 0;
   uint32_t per_kind[4] = {};
@@ -318,6 +395,7 @@ void loop_run(uint32_t count)
   uint32_t t_prog = t0;
   memset(txbuf, 0xff, sizeof(txbuf)); // the write padding stays 0xFF
   for (uint32_t i = 0; count == 0 || i < count; i++) {
+    const uint32_t t_iter = cyc();
     const uint32_t x = run_cfg.only ? run_cfg.only : i; // the transfer whose data to use
     if (stop_requested()) {
       stopped = true;
@@ -351,8 +429,10 @@ void loop_run(uint32_t count)
       digitalToggle(LED_GREEN);
       Serial.println("PROG " + String(done) + " " + String(errors) + " " + String(now - t0));
     }
+    steps.total += cyc() - t_iter;
   }
   print_stats();
+  print_steps(done);
   String end = "END " + String(done) + " " + String(errors);
   for (int k = 0; kinds[k] != Kind::None; k++) {
     String name = kind_names[(int)kinds[k]];

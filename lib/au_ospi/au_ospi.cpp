@@ -63,9 +63,19 @@ bool loop_write(const uint8_t* data, uint32_t n)
     && ospi::transmit(data);
 }
 
+// no-tree-loop-distribute-patterns: else GCC turns the zero loop back into memset
+__attribute__((optimize("no-tree-loop-distribute-patterns")))
 bool loop_read(uint8_t* data, uint32_t n)
 {
-  memset(data, 0, n);
+  // zeroed word by word (newlib-nano's memset is a byte loop)
+  uint32_t k = 0;
+  const uint32_t z = 0;
+  for (; k + 4 <= n; k += 4) {
+    memcpy(data + k, &z, 4);
+  }
+  for (; k < n; k++) {
+    data[k] = 0;
+  }
   return ospi::command(read_op() + LOOP, cfg.dummy, n, cfg.dqs)
     && ospi::receive(data);
 }
@@ -75,6 +85,9 @@ bool loop_read(uint8_t* data, uint32_t n)
 // byte alone), hence the table.
 constexpr uint32_t PRBS_TAPS = 0x80200003;
 static uint32_t prbs_tab[256];
+// prbs_out[j][v] / prbs_next[j][v]: the word / the state for the state
+// v << 8j. 8 KB.
+static uint32_t prbs_out[4][256], prbs_next[4][256];
 
 static uint32_t prbs_step8_slow(uint32_t s)
 {
@@ -89,6 +102,15 @@ bool prbs_init()
 {
   for (uint32_t v = 0; v < 256; v++) {
     prbs_tab[v] = prbs_step8_slow(v);
+    for (uint32_t j = 0; j < 4; j++) {
+      uint32_t s = v << (8 * j), w = 0;
+      for (uint32_t k = 0; k < 4; k++) {
+        w |= (s & 0xFF) << (8 * k);
+        s = prbs_step8_slow(s);
+      }
+      prbs_out[j][v] = w;
+      prbs_next[j][v] = s;
+    }
   }
   uint32_t a = 0x12345678, b = a;
   for (int k = 0; k < 4096; k++) {
@@ -98,16 +120,80 @@ bool prbs_init()
       return false;
     }
   }
-  return true;
+  // the word-at-a-time prbs_fill / prbs_equal against the byte steps, a few
+  // seeds, 67 bytes (16 words + a 3-byte tail), from an odd address
+  uint8_t buf[68];
+  const uint32_t seeds[] = { 0x12345678, 0xFFFFFFFF, 0x80000000, 0x00000002, 0xDEADBEEE };
+  for (uint32_t seed : seeds) {
+    prbs_fill(seed, buf + 1, 67);
+    uint32_t s = seed;
+    for (int k = 0; k < 67; k++) {
+      if (buf[1 + k] != (uint8_t)s) {
+        return false;
+      }
+      s = prbs_step8_slow(s);
+    }
+    if (!prbs_equal(seed, buf + 1, 67)) {
+      return false;
+    }
+  }
+  prbs_fill(0x12345678, buf + 1, 11);
+  if (!prbs_equal(0x12345678, buf + 1, 11)) {
+    return false;
+  }
+  buf[1 + 10] ^= 0x40; // a wrong byte in the tail ...
+  if (prbs_equal(0x12345678, buf + 1, 11)) {
+    return false;
+  }
+  buf[1 + 10] ^= 0x40;
+  buf[1 + 5] ^= 0x01; // ... and in a word
+  return !prbs_equal(0x12345678, buf + 1, 11);
+}
+
+// 4 bytes at a time. The LFSR is linear over GF(2): the next 4 output
+// bytes (as a little-endian word) and the state 32 steps on are each the
+// XOR of one table entry per byte of the state, so the 8 loads don't wait
+// for each other (the byte-step chain shift -> load -> xor did: 37.3 us
+// fill / 43.1 us check per 4 KB with -O2, STEPS:, 2026-12-09).
+// prbs_out / prbs_next: see prbs_init (built there) and prbs_word.
+
+static inline uint32_t prbs_word(uint32_t& s)
+{
+  const uint32_t b0 = s & 0xFF, b1 = (s >> 8) & 0xFF, b2 = (s >> 16) & 0xFF, b3 = s >> 24;
+  const uint32_t w = prbs_out[0][b0] ^ prbs_out[1][b1] ^ prbs_out[2][b2] ^ prbs_out[3][b3];
+  s = prbs_next[0][b0] ^ prbs_next[1][b1] ^ prbs_next[2][b2] ^ prbs_next[3][b3];
+  return w; // little-endian: the first byte is the low one
 }
 
 void prbs_fill(uint32_t seed, uint8_t* p, uint32_t n)
 {
   uint32_t s = seed ? seed : 0xFFFFFFFF;
-  for (uint32_t k = 0; k < n; k++) {
+  uint32_t k = 0;
+  for (; k + 4 <= n; k += 4) {
+    const uint32_t w = prbs_word(s);
+    memcpy(p + k, &w, 4);
+  }
+  for (; k < n; k++) {
     p[k] = s;
     s = (s >> 8) ^ prbs_tab[s & 0xFF];
   }
+}
+
+bool prbs_equal(uint32_t seed, const uint8_t* p, uint32_t n)
+{
+  uint32_t s = seed ? seed : 0xFFFFFFFF;
+  uint32_t k = 0;
+  uint32_t diff = 0;
+  for (; k + 4 <= n; k += 4) {
+    uint32_t w;
+    memcpy(&w, p + k, 4);
+    diff |= w ^ prbs_word(s);
+  }
+  for (; k < n; k++) {
+    diff |= (uint8_t)(p[k] ^ s);
+    s = (s >> 8) ^ prbs_tab[s & 0xFF];
+  }
+  return diff == 0;
 }
 
 // Odd seeds reached the Au as seed - 1; seed 0xFFFFFFCA (seed 1 transfer

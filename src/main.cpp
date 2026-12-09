@@ -307,6 +307,8 @@ void print_settings()
   }
   Serial.println("Bus: " + String(ospi::cfg.lines) + " line(s) DTR, " + String(au::cfg.dummy) + " dummy cycles, DQS " + (au::cfg.dqs ? "on" : "off") + ", delay block " + dly + ", warmup " + String(au::cfg.warmup_bytes) + " bytes, write " + (echo_mode ? "echo" : "fox") + ", fill " + fill_names[(uint32_t)ospi::cfg.access]
                  + (ospi::cfg.access >= ospi::Access::Mdma ? String(" (") + burst_names[ospi::cfg.mdma_burst] + ", read request " + String(ospi::cfg.mdma_rd_req) + " bytes, write tail " + tail_names[ospi::cfg.mdma_tail] + ")" : String("")));
+  Serial.println("CPU: " + String(SystemCoreClock / 1000000) + " MHz, I-cache " + ((SCB->CCR & SCB_CCR_IC_Msk) ? "on" : "off")
+                 + ", D-cache " + ((SCB->CCR & SCB_CCR_DC_Msk) ? "on" : "off"));
   Serial.println("Loop: " + String(run_cfg.len) + " bytes, seed " + String(run_cfg.seed) + ", only " + String(run_cfg.only) + ", dump " + (run_cfg.dump ? "on" : "off") + ", mode " + mode_names[run_cfg.mode]);
 }
 

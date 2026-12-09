@@ -115,11 +115,16 @@ void clear_failure();
 // address phase); excess = measured - ideal, in CPU cycles. The smallest
 // excess is the fixed overhead (start latency, end detection); more than
 // that = CLK stopped (FIFO empty/full) or late end detection.
+// pre / post: CPU cycles before and after it in the same call (sums):
+// pre = from entering ospi::transmit / receive's data phase code to the
+// start (buffer copy, cache clean, MDMA setup), post = from TC seen to the
+// return (MDMA stop, cache invalidate, copy out of the MDMA buffer).
 struct PhaseTime {
   uint32_t count;
   int64_t sum;    // of the excess
   int32_t min, max;
   uint32_t ideal; // of the last one
+  int64_t pre, post;
 };
 // FIFO stall indicators (Access::Cpu and Mdma; see ospi_host.cpp): data
 // phases (xfers) in which the FIFO was seen empty on a write / full on a

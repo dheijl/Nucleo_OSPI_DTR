@@ -870,6 +870,164 @@ Also found with the PRBS tests: in octal DTR the OCTOSPI clears address
 bit 0 (RM0468 25.4.8: the start address must be even; here also with DQS
 on), so the PRBS seeds are always even.
 
+### 4096-byte transfers (2026-12-09)
+
+`n<n>` takes 2..4096 bytes since 2026-12-09 (`MAX_LEN`). Only the PRBS
+modes use that (`m1`, `m2`, `c<n>`, `cw<n>`, `cwh<n>`): the Au checks PRBS
+writes of any length up to 64 KB and sends PRBS reads of any length, but
+its loop buffer is 256 bytes (`au::LOOP_MAX`), so `m0`/`m3` and `ch<n>`
+refuse longer transfers (`LOOP: refused`, `END ... refused`). Changes
+for it:
+
+- `MDMA_BUF_LEN` 4096 + 32: at 4096 a 4096-byte write plus its 2 padding
+  bytes (4098) would have silently fallen back to `u1`.
+- `au::valid_seed` keeps seeds out of the top 64 KB (was 1 KB): a seed is
+  also the address, and address + length past 4 GB is an invalid access
+  (TEF, the data phase never ends). None of the 5080 harvested PRBS
+  transfers lies in the newly excluded range, so their data is unchanged.
+
+**Sweep** (setup C, recommended settings, 100,000 PRBS reads or writes per
+line, `--mode read` / `write`, `--length` 64..4096; files `sweep80.txt` /
+`sweep90.txt` in the Au directory). TIME excess avg in ns:
+
+| length | 80 `u1` rd | 80 `u1` wr | 80 `u2` rd | 80 `u2` wr | 90 `u1` rd | 90 `u1` wr | 90 `u2` rd | 90 `u2` wr |
+| -----: | ---------: | ---------: | ---------: | ---------: | ---------: | ---------: | ---------: | ---------: |
+|     64 |        932 |        772 |        723 |        692 |        967 |        781 |        590 |        640 |
+|    256 |      2,176 |        969 |        740 |        714 |      2,354 |      1,110 |        687 |        661 |
+|   1024 |      7,150 |      1,754 |        778 |        689 |      7,883 |      2,430 |        752 |        772 |
+|   4096 |     27,056 |      4,900 |        980 |        690 |     29,981 |      7,709 |      1,020 |      1,174 |
+
+- **0 bad transfers in all 32 runs** (3.2 million, among them 4 x 100,000
+  transfers of 4 KB = 1.6 GB), also at 90 MHz `y60`, which has only
+  `y59..y61` clean: long transfers need no more margin than 256 bytes.
+- `u1`: reads stall about half the time (the CPU reads ~80 MB/s; at 90
+  MHz `read full` in every transfer), writes +4.9 / +7.7 us per 4 KB.
+- `u2` at 80 MHz: flat, CLK continuous over 4 KB in both directions,
+  4096 / 26.8 us = 153 MB/s read, 155 MB/s write on the bus (160 max).
+- `u2` at 90 MHz: not quite flat, +430 ns read / +530 ns write from 64 to
+  4096 bytes (~2 % of the phase; the FIFO counters don't see it). **Cause:
+  `u2`'s own SR polling.** `u3` (the CPU spins on the DWT counter for 90 %
+  of the phase) at 4096 bytes, 100,000 each: read excess 605 ns, write
+  758 ns, 0 bad, i.e. as at 64 bytes: continuous CLK, 4096 / 23.5 us =
+  **174 MB/s on the bus at 90 MHz** (180 max). The SR reads go over the
+  same AHB path as the MDMA's DR accesses. So `u3` is the mode for real use
+  (`autocal.py --access u3` is the default now, `quicktest_u3.sh`); `u2`
+  for its counters, which disturb what they measure above 80 MHz on long
+  transfers. At 256 bytes `u2` and `u3` are within noise (`quicktest_u2.sh`
+  / `quicktest_u3.sh`, 1,000,000 each at 75/80/90 MHz, 0 bad).
+- The transfer rate in MB/s that `loop_test.py` shows is **not** the bus:
+  `u2` 4 KB reads at 80 MHz run 6,363/s = 157 us per transfer, of which
+  ~27 us on the bus; 4 KB writes are even slower with `u2` (94.6 us per
+  transfer) than with `u1` (80.3 us), though `u2`'s bus phase is shorter.
+  The rest is CPU work around the transfer. `r<n>` now prints a `STEPS:`
+  line that splits it up (below).
+
+**STEPS: line.** Before `END`, `r<n>` prints the average CPU time per
+transfer and its parts (DWT cycle counter):
+
+```
+STEPS: avg per transfer, ns: total T = fill F + clear C + bus B + check K + status S + other O; bus = command etc. X; write pre P phase H post Q; read pre P phase H post Q
+```
+
+- fill: the test data (`prbs_fill`, `loop_data`); clear: `memset` of the
+  receive buffer; bus: the `au::` calls of the transfer; check: `memcmp`;
+  status: the Au's status read after a PRBS write (`m2`); other: the rest
+  of `loop_run`'s iteration (stop check, progress line).
+- write / read (data phases of 32+ bytes, `ospi::PhaseTime`): pre = from
+  entering the data phase code to the start (MDMA: copy into `mdma_buf`,
+  cache clean, MDMA setup), phase = the data phase (ideal + excess, as in
+  `TIME:`), post = from TC to the return (MDMA: stop, cache invalidate,
+  copy out). command etc. = bus minus those (the command phase setup).
+
+**STEPS results, 4096 bytes, 80 MHz, 100,000 each, 0 bad** (us per
+transfer; `steps80.txt` in the Au directory):
+
+| access, mode | total | fill | clear | check | status | command | pre  | phase | post |
+| ------------ | ----: | ---: | ----: | ----: | -----: | ------: | ---: | ----: | ---: |
+| `u1` read    | 154.9 | 44.8 |  15.0 |  41.7 |      - |     1.1 |  0.3 |  51.5 |  0.3 |
+| `u1` write   |  80.0 | 44.8 |     - |     - |    2.8 |     1.2 |  0.3 |  30.6 |  0.1 |
+| `u2` read    | 157.5 | 44.8 |  15.0 |  41.7 |      - |     1.1 |  0.7 |  27.7 | 26.3 |
+| `u2` write   | 101.8 | 44.8 |     - |     - |    2.8 |     1.1 | 26.2 |  26.4 |  0.2 |
+| `u3` read    | 156.5 | 44.8 |  15.0 |  41.7 |      - |     1.1 |  0.7 |  26.7 | 26.3 |
+| `u3` write   | 101.8 | 44.8 |     - |     - |    2.8 |     1.1 | 26.2 |  26.4 |  0.2 |
+
+(other ~0.3 us everywhere.) The ideal data phase is 25.8 / 25.7 us.
+
+- **The bus is only 17 % of a `u3` read** (26.7 of 156.5 us). The rest is
+  plain memory work on 4 KB: `prbs_fill` 44.8 us (11 ns per byte), the
+  `memset` 15.0 us (3.7 ns per byte), the `memcmp` 41.7 us (10 ns per
+  byte), and with MDMA the copy through `mdma_buf` (pre on writes:
+  `memcpy` + cache clean 26.2 us; post on reads: cache invalidate +
+  `memcpy` 26.3 us).
+- **Why so slow:** the build uses `-Os` and newlib-nano
+  (`--specs=nano.specs`, the STM32duino default), whose `memcpy`,
+  `memset` and `memcmp` are size-optimised byte loops. At 550 MHz that is
+  2-6 CPU cycles per byte, with the D-cache on. Word-at-a-time loops
+  would do 4 KB in a few us.
+- **The `u2` write puzzle:** `u1` writes straight from the caller's
+  buffer, MDMA writes first copy it into `mdma_buf` (26.2 us); the bus
+  phase saves 4.2 us (30.6 -> 26.4), the copy costs 26 us, so `u2`/`u3`
+  writes are 22 us slower per 4 KB transfer. Reads: `u1` loses the time
+  on the bus (CLK stalls), MDMA in the copy out, so they end up equal.
+- `u2` read excess was 1.9 us in this run (980 ns in the sweep with the
+  previous build), `u3` 0.9 us: the polling loop's cost depends on the
+  code layout; `u3` doesn't care.
+- command phase ~1.1 us, status read after a PRBS write 2.8 us.
+
+**Making the CPU work faster (2026-12-09).** Three changes, measured the
+same way (4096 bytes, 80 MHz, 100,000 each, all 0 bad; `steps80_fast.txt`,
+`steps80_o2.txt`, `steps80_tab.txt` in the Au directory):
+
+1. `ospi_host`: the copies into / out of `mdma_buf` 16 bytes per loop
+   (`copy_fast`, unaligned word loads/stores).
+2. Test code: word-wise zero / compare (`src/fastmem.h`), `prbs_fill` with
+   word stores, and `au::prbs_equal`, which generates the expected PRBS
+   while comparing, so a PRBS read needs no fill and no `memcmp` (the
+   expected data is only made for an error report). These loops carry
+   `optimize("no-tree-loop-distribute-patterns")` (and `noinline` in
+   `fastmem.h`), else GCC turns them back into `memset` / `memcmp` calls;
+   checked with `objdump`.
+3. `-O2` instead of `-Os` (`platformio.ini`, `build_unflags = -Os`).
+
+Then the PRBS from tables: the LFSR is linear over GF(2), so the next 4
+output bytes and the state 4 bytes on are each the XOR of one entry per
+state byte from 4 tables of 256 words (`prbs_out` / `prbs_next`, 8 KB,
+built and checked in `au::prbs_init`), instead of 4 dependent byte steps.
+
+| us per 4 KB transfer | start (`-Os`) | 1+2, `-Os` | 1+2, `-O2` | + PRBS tables |
+| -------------------- | ------------: | ---------: | ---------: | ------------: |
+| `u3` read            |         156.5 |      120.5 |       84.6 |      **75.3** |
+| `u3` write           |         101.8 |      110.2 |       81.2 |      **75.2** |
+| `u1` read            |         154.9 |      134.2 |       91.6 |          82.8 |
+| `u1` write           |          80.0 |      100.4 |       73.2 |      **67.2** |
+
+- With `-Os` the word-wise PRBS was slower than the byte loop (fill 44.8
+  -> 65.3 us): `prbs_word` wasn't inlined, its state went through memory.
+  `-O2` fixed that.
+- Last column, `u3` read: clear 4.7 + bus 36.8 (command 1.1, pre 0.6,
+  phase 26.9, post 8.3) + check 33.5 us. `u3` write: fill 31.7 + bus 40.9
+  (command 1.0, pre 13.2, phase 26.4) + status 2.4 us.
+- What is left is CPU-bound, not a cache problem: the PRBS loop is ~30
+  instructions per word with a dependency chain (~17 cycles per word at
+  550 MHz), the zero loop 5 instructions per word (2.5 cycles). Setting
+  the Cortex-M7's `ACTLR.DISRAMODE` (no automatic read-allocate mode on
+  long store runs, the suspicion for the slow stores; a temporary `p1`
+  setting) changed nothing at all (75.3 / 75.2 / 67.2 us either way), so
+  it was removed again. `?` now prints a `CPU:` line (core clock, I- and
+  D-cache on/off).
+- The MDMA bounce buffer is memory-bound: before a write the cache clean
+  writes 128 dirty lines of `mdma_buf` back to the AXI SRAM, after a read
+  every line misses again (pre 13.2 / post 8.3 us, `u1` ~0.1-0.5 us).
+- Without the test work (fill, clear, check, status), what an application
+  would see per 4 KB at 80 MHz: `u3` read 36.8 us (111 MB/s), `u3` write
+  40.6 us (101 MB/s), `u1` write 32.9 us (125 MB/s): the bounce buffer
+  costs MDMA writes more than `u1` loses to CLK stalls.
+- `quicktest_u3.sh` on this build (256-byte loop transfers): 0 bad in
+  1,000,000 each at 75 / 80 / 90 MHz, TIME excess unchanged (~290-310
+  ns), ~70,000 transfers/s instead of ~53,000. Per transfer at 80 MHz
+  14.2 us: bus 9.9 (command etc. 2.6 for the two commands, write pre 1.4,
+  read post 1.0), `loop_data` fill 3.7 (still byte stores), check 0.5.
+
 ## Long runs at 80 MHz (2026-12-07)
 
 With `u1` and the Au's write calibration, the 80 MHz setting is
