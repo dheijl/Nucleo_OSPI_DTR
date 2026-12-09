@@ -134,7 +134,19 @@ least T/4.
 `src/main.cpp`: wait for DRQ, then read 196 bytes from the Au and write the
 "quick brown fox" text to it. Print `TX: <hex>` / `RX: <hex>` lines and the
 elapsed time. Yellow LED = waiting for DRQ, green toggles per transaction,
-red = OCTOSPI error.
+red = OCTOSPI error. It also holds the serial command parser (the commands
+are listed at its top).
+
+Source files (split from the one `main.cpp` on 2026-12-09, code unchanged):
+
+| file | contents |
+| ---- | -------- |
+| `ospi_host.h/.cpp` | OCTOSPI1 host side: pins, kernel clock (`set_clk`), delay block, command phase (`ospi_cmd`), data phase (`ospi_transmit` / `ospi_receive`: HAL, `u1` CPU, `u2`/`u3` MDMA), FIFO stall counters, `TIME:` measurement |
+| `au_ospi.h/.cpp` | the Au's protocol: opcodes, write padding, loop write/read, warmup read, PRBS generator, status read, Au input delay taps |
+| `test_data.h/.cpp` | loopback data, transfer seeds, harvested transfers, crafted patterns (`cp<n>`, `g...`) |
+| `loop_test.h/.cpp` | the `r<n>` runs (`m0`..`m3`), ERR / PROG / TIME / FIFO / END output |
+| `calibrate.h/.cpp` | `c<n>`, `cp<n>`, `ch<n>` (reads), `cw<n>`, `cwh<n>` (writes), `i<n>`, `j<n>` |
+| `console.h` | `print_settings`, `print_hex` (defined in `main.cpp`) |
 
 **CLK:** OCTOSPI1's kernel clock is PLL2R at 2 x CLK (HSE 8 MHz / M 4 = 2 MHz
 reference, VCO at 400 MHz or more), and the OCTOSPI prescaler divides it by 2.

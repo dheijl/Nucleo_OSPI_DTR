@@ -1,0 +1,478 @@
+// Calibration: the delay block for reads (c<n>, cp<n>, ch<n>) and the Au's
+// input delay for writes (cw<n>, cwh<n>, i<n>, j<n>).
+
+#include "calibrate.h"
+#include "ospi_host.h"
+#include "au_ospi.h"
+#include "test_data.h"
+#include "loop_test.h"
+#include "console.h"
+
+// Calibrate the delay block for reads: for y1..y128 at the current k, up to
+// per_y reads of loop_len bytes (a y stops early after 10 bad
+// transfers or a failed transfer), then set y to the middle of the longest
+// run of y values without a bad transfer. Only reads depend on y.
+//  - c<n>: PRBS reads (fresh data per read, tests nothing else).
+//  - cp<n>: reads of the 12 buffers above (pattern_fill), stored once
+//    per y and variant with a loop write (writes don't depend on y, so a
+//    write error would show at every y). 256 bytes, meant for 8 lines.
+//    Also counts the bad reads per IO line.
+//  - ch<n>: the same with the harvested transfers (harvest_fill) as the
+//    buffers, loop_len bytes each, per_y reads of each of them per y.
+// Any character received stops it (y is then left as it was). Output:
+//   CAL: k<k>, y1..y128, <per_y> PRBS|pattern reads of <n> bytes per y, ...
+//   CAL: k<k>, y1..y128, <per_y> reads of each of <h> harvested transfers ...
+//   CALY <y> <bad> <done>[ <IO0> .. <IO7>]   per y (cp, ch: bad reads per line)
+//   CAL: clean y<a>..y<b> (<w> values) at k<k>, set y<c>[, note]
+//   CAL: no clean y at k<k>, y stays <y>  |  CAL: stopped, y stays <y>
+//   CAL: no harvested transfers (h<seed>:<i>), y stays <y>
+//   CAL END
+// followed by the CLK:/Bus:/Loop: settings lines.
+void calibrate(uint32_t per_y, CalSource src)
+{
+  const bool pattern = src != CAL_PRBS; // stored buffers, loop reads
+  if (per_y == 0) {
+    per_y = src == CAL_HARVEST ? 100 : 1000;
+  }
+  const uint32_t n = src == CAL_PATTERN ? PAT_LEN : loop_len;
+  const uint32_t old_y = dly_setting;
+  if (src == CAL_HARVEST && harv_count == 0) {
+    Serial.println("CAL: no harvested transfers (h<seed>:<i>), y stays " + String(old_y));
+    Serial.println("CAL END");
+    return;
+  }
+  if (src == CAL_HARVEST) {
+    Serial.println("CAL: k" + String(dly_tap) + ", y1..y128, " + String(per_y) + " reads of each of " + String(harv_count) + " harvested transfers of " + String(n) + " bytes per y, " + String(lines) + " line(s), " + String(clk_mhz) + " MHz, DQS " + (use_dqs ? "on" : "off"));
+  }
+  else {
+    Serial.println("CAL: k" + String(dly_tap) + ", y1..y128, " + String(per_y) + (pattern ? " pattern" : " PRBS") + " reads of " + String(n) + " bytes per y, " + String(lines) + " line(s), " + String(clk_mhz) + " MHz, DQS " + (use_dqs ? "on" : "off"));
+  }
+  if (src == CAL_PATTERN && pat_ctx) {
+    Serial.println("CAL: patterns: " + context_desc() + ", in " + String(CTX_VARIANTS) + " random surroundings");
+  }
+  if (src == CAL_PATTERN && lines != 8) {
+    Serial.println("CAL: note: the patterns are made for 8 lines");
+  }
+  static uint32_t bad[129];
+  bool stopped = false;
+  memset(txbuf, 0xff, sizeof(txbuf));
+  uint32_t y;
+  for (y = 1; y <= 128; y++) {
+    if (Serial.available()) {
+      while (Serial.available()) {
+        Serial.read();
+      }
+      stopped = true;
+      break;
+    }
+    dly_setting = y;
+    set_clk(clk_mhz, true); // a full OCTOSPI reset, needed after failed reads
+    need_warmup = true;
+    warmup();
+    uint32_t b = 0, j = 0;
+    uint32_t per_line[8] = {};
+    if (!pattern) {
+      while (j < per_y) {
+        const char* kind = xfer_prbs_read(y * per_y + j, n, true);
+        j++;
+        if (kind) {
+          b++;
+          if (b >= 10 || strcmp(kind, "XFER") == 0) {
+            break;
+          }
+        }
+      }
+    }
+    else {
+      bool give_up = false;
+      const uint32_t nvar = src == CAL_HARVEST ? harv_count : pat_ctx ? CTX_VARIANTS : PAT_VARIANTS;
+      for (uint32_t k = 0; k < nvar && !give_up; k++) {
+        // txbuf[n..] stay 0xFF (write padding)
+        if (src == CAL_HARVEST) {
+          harvest_fill(k, txbuf, n);
+        }
+        else {
+          pattern_fill(k, txbuf);
+        }
+        if (!loop_write(txbuf, n)) {
+          report_xfer(y);
+          b++;
+          break;
+        }
+        // cp: per_y reads per y over all buffers; ch: per_y of each
+        const uint32_t reads = src == CAL_HARVEST ? per_y : (per_y + nvar - 1) / nvar;
+        for (uint32_t r = 0; r < reads; r++) {
+          j++;
+          if (!loop_read(rxbuf, n)) {
+            report_xfer(y);
+            b++;
+            give_up = true;
+            break;
+          }
+          uint8_t bits = 0;
+          for (uint32_t q = 0; q < n; q++) {
+            bits |= rxbuf[q] ^ txbuf[q];
+          }
+          if (bits) {
+            b++;
+            for (uint32_t l = 0; l < 8; l++) {
+              per_line[l] += (bits >> l) & 1;
+            }
+            if (b >= 10) {
+              give_up = true;
+              break;
+            }
+          }
+        }
+      }
+    }
+    bad[y] = b;
+    String row = "CALY " + String(y) + " " + String(b) + " " + String(j);
+    if (pattern) {
+      for (uint32_t l = 0; l < 8; l++) {
+        row += " " + String(per_line[l]);
+      }
+    }
+    Serial.println(row);
+    digitalToggle(LED_GREEN);
+  }
+  // the longest run of clean y values
+  uint32_t best_a = 0, best_len = 0, run_a = 0;
+  for (uint32_t k = 1; k < y; k++) {
+    if (bad[k] == 0) {
+      if (run_a == 0) {
+        run_a = k;
+      }
+      if (k - run_a + 1 > best_len) {
+        best_len = k - run_a + 1;
+        best_a = run_a;
+      }
+    }
+    else {
+      run_a = 0;
+    }
+  }
+  if (stopped || best_len == 0) {
+    dly_setting = old_y;
+    String why = stopped ? String("stopped") : "no clean y at k" + String(dly_tap);
+    Serial.println("CAL: " + why + ", y stays " + String(old_y));
+  }
+  else {
+    uint32_t best_b = best_a + best_len - 1;
+    dly_setting = (best_a + best_b) / 2;
+    String note;
+    if (best_b == 128) {
+      note = ", the run reaches y128: its real middle may be higher, try k" + String(dly_tap + 1);
+    }
+    else if (best_a == 1) {
+      note = ", the run starts at y1: its real middle may be lower";
+    }
+    Serial.println("CAL: clean y" + String(best_a) + "..y" + String(best_b) + " (" + String(best_len) + " values) at k" + String(dly_tap) + ", set y" + String(dly_setting) + note);
+  }
+  Serial.println("CAL END");
+  set_clk(clk_mhz);
+  need_warmup = true;
+}
+
+static void print_taps(const AuStatus& st)
+{
+  if (st.taps[0] == 0xFF) {
+    Serial.println("Au input delay: the Au's bitstream has no input delay opcode");
+    return;
+  }
+  Serial.print("Au input delay taps IO0..IO7:");
+  for (int k = 0; k < 8; k++) {
+    Serial.print(' ');
+    Serial.print(st.taps[k]);
+  }
+  Serial.print(", CLK: ");
+  Serial.println(st.clk_tap == 0xFF ? String("none (older bitstream)") : String(st.clk_tap));
+}
+
+// i<n>[:<hex mask>] (data lines) or j<n> (CLK)
+void set_input_delay(const char* arg, bool clk)
+{
+  char* end;
+  uint32_t tap = strtoul(arg, &end, 10);
+  uint32_t mask = 0;
+  if (!clk && *end == ':') {
+    mask = strtoul(end + 1, nullptr, 16);
+  }
+  if (end == arg || tap > 31 || mask > 0xFF) {
+    Serial.println(clk ? "CLK delay must be 0..31 (j<tap>)" : "input delay must be 0..31, optional line mask 1..FF (i<tap>[:<hex>])");
+    return;
+  }
+  if (!au_set_delay(tap, mask, clk)) {
+    Serial.println("input delay: transfer failed");
+    return;
+  }
+  AuStatus st;
+  if (read_status(st, true)) {
+    print_taps(st);
+  }
+  else {
+    Serial.println("input delay set, but no two status reads agreed");
+  }
+}
+
+// The IO lines that bad bits (the Au's status byte 10, ORed over a write)
+// were on: 8 lines bit n = IOn; 4 lines both nibbles on IO0..IO3; 1 line IO0
+static uint8_t bad_lines(uint8_t bits)
+{
+  if (lines == 8) {
+    return bits;
+  }
+  if (lines == 4) {
+    return (bits | bits >> 4) & 0x0F;
+  }
+  return bits ? 0x01 : 0;
+}
+
+uint8_t active_lines() { return lines == 8 ? 0xFF : lines == 4 ? 0x0F : 0x01; }
+
+// One PRBS write (of the given seed) for the write calibration, then the Au's status. Returns
+// the IO lines with bad bits (0 = clean); a failed transfer, a lost write or
+// a wrong seed counts for all lines.
+static uint8_t cal_write(uint32_t seed, uint32_t n)
+{
+  prbs_fill(seed, txbuf, n);
+  if (!(ospi_cmd(prbs_write_op(), 0, n + write_pad(), false, true, seed)
+        && ospi_transmit(txbuf))) {
+    HAL_OSPI_Abort(&hospi);
+    return active_lines();
+  }
+  AuStatus st;
+  if (read_status(st, false) && st.seed == seed && st.cnt == n && st.bad == 0) {
+    return 0;
+  }
+  // only believe a bad status that reads the same twice
+  if (!read_status(st, true) || st.seed != seed) {
+    return active_lines();
+  }
+  if (st.cnt == n && st.bad == 0) {
+    return 0;
+  }
+  uint8_t m = bad_lines(st.bits);
+  return m ? m : active_lines();
+}
+
+// the longest run of k in [lo, hi] with bad(k) == 0; false if none
+template <typename F>
+static bool longest_clean(int32_t lo, int32_t hi, F bad, int32_t& a, int32_t& b)
+{
+  int32_t best_a = 0, best_len = 0, run_len = 0;
+  for (int32_t k = lo; k <= hi; k++) {
+    run_len = bad(k) ? 0 : run_len + 1;
+    if (run_len > best_len) {
+      best_len = run_len;
+      best_a = k + 1 - run_len;
+    }
+  }
+  a = best_a;
+  b = best_a + best_len - 1;
+  return best_len > 0;
+}
+
+// Calibrate the Au's write sampling, per IO line: for skew s = -31..31 (see
+// au_set_skew; all lines move together), up to per_s PRBS writes of
+// loop_len bytes, each followed by a status read that tells which lines had
+// bad bits. Each line gets its own longest clean run of s and its middle;
+// then the CLK tap goes to minus the earliest middle and each line's data
+// tap to its middle plus the CLK tap (the line with the earliest middle gets
+// data tap 0). An s stops early once every line in use has 10 bad writes.
+// Any character received stops it (the taps are then set back).
+// harvested (cwh<n>): instead of per_s writes with new seeds, per_s writes
+// of each harvested transfer (hp<seed>:<i> only: the Au can check PRBS data
+// alone), in list order; the rest is the same. loop_test.py --wauto uses
+// the per-line maps and sets the final taps itself.
+// Output:
+//   CALW: s-31..s31 (data tap - CLK tap), <per_s> PRBS writes ...
+//         (cwh: ..., <per_s> writes of each of <h> harvested PRBS transfers ...)
+//   CALW <s> <bad> <done> <IO0> .. <IO7>   per s: bad writes (any line),
+//                                          writes done, bad writes per line
+//   CALW: all lines clean s<a>..s<b> (<w> values)    (or: no common clean s)
+//   CALW: IO<k> clean s<a>..s<b> (<w> values), middle s<m>   per line in use
+//   CALW: set CLK tap <c>, data taps <d0> .. <d7> (-i j<c>,i<d>:<mask>,...)[, note]
+//   CALW: no clean s on IO<k>, taps set back  |  CALW: stopped, taps set back
+//   Au input delay taps ...
+//   CALW END
+void calibrate_write(uint32_t per_s, bool harvested)
+{
+  if (per_s == 0) {
+    per_s = harvested ? 100 : 1000;
+  }
+  const uint32_t n = loop_len;
+  const uint8_t used = active_lines();
+  if (harvested) {
+    uint32_t loops = 0;
+    for (uint32_t k = 0; k < harv_count; k++) {
+      loops += !harv[k].prbs;
+    }
+    if (harv_count == 0 || loops) {
+      Serial.println(harv_count == 0 ? String("CALW: no harvested transfers (hp<seed>:<i>)")
+                                     : "CALW: " + String(loops) + " harvested transfers are loopback data (h<seed>:<i>): the Au can only check PRBS writes (hp<seed>:<i>)");
+      Serial.println("CALW END");
+      return;
+    }
+    Serial.println("CALW: s-31..s31 (data tap - CLK tap), " + String(per_s) + " writes of each of " + String(harv_count) + " harvested PRBS transfers of " + String(n) + " bytes per s, " + String(lines) + " line(s), " + String(clk_mhz) + " MHz, fill " + fill_names[fill_mode] + ", per line");
+  }
+  else {
+    Serial.println("CALW: s-31..s31 (data tap - CLK tap), " + String(per_s) + " PRBS writes of " + String(n) + " bytes per s, " + String(lines) + " line(s), " + String(clk_mhz) + " MHz, fill " + fill_names[fill_mode] + ", per line");
+  }
+  const uint32_t total = harvested ? per_s * harv_count : per_s; // writes per s
+  warmup();
+  AuStatus st = {};
+  if (!read_status(st, true) || st.taps[0] > 31 || st.clk_tap > 31) {
+    Serial.println(st.taps[0] == 0xFF || st.clk_tap == 0xFF
+                     ? "CALW: the Au's bitstream has no input/CLK delay opcode"
+                     : "CALW: no two status reads agreed (calibrate the reads first)");
+    Serial.println("CALW END");
+    return;
+  }
+  uint8_t old_taps[8];
+  memcpy(old_taps, st.taps, 8);
+  const uint32_t old_clk = st.clk_tap;
+  static uint32_t bad_any[63];      // index s + 31
+  static uint32_t bad_line[63][8];
+  bool stopped = false;
+  memset(txbuf, 0xff, sizeof(txbuf)); // the write padding stays 0xFF
+  int32_t sk;
+  for (sk = -31; sk <= 31; sk++) {
+    if (Serial.available()) {
+      while (Serial.available()) {
+        Serial.read();
+      }
+      stopped = true;
+      break;
+    }
+    uint32_t* bl = bad_line[sk + 31];
+    uint32_t ba = 0, done = 0;
+    memset(bl, 0, 8 * sizeof(uint32_t));
+    bool ok = au_set_skew(sk) && read_status(st, true) && st.clk_tap == skew_clk(sk);
+    for (int k = 0; ok && k < 8; k++) {
+      ok = st.taps[k] == skew_data(sk);
+    }
+    if (!ok) {
+      // the taps couldn't be set or checked: bad on every line
+      ba = 9999;
+      for (int k = 0; k < 8; k++) {
+        bl[k] = (used >> k & 1) ? 9999 : 0;
+      }
+    }
+    while (ok && done < total) {
+      uint32_t seed;
+      if (harvested) {
+        const Harvested& h = harv[done / per_s];
+        seed = xfer_seed_of(h.seed, h.i);
+      }
+      else {
+        seed = xfer_seed((sk + 31) * per_s + done);
+      }
+      uint8_t m = cal_write(seed, n);
+      done++;
+      if (m) {
+        ba++;
+        for (int k = 0; k < 8; k++) {
+          bl[k] += m >> k & 1;
+        }
+        // stop once every line in use has 10 bad writes
+        bool all = true;
+        for (int k = 0; k < 8; k++) {
+          if ((used >> k & 1) && bl[k] < 10) {
+            all = false;
+          }
+        }
+        if (all) {
+          break;
+        }
+      }
+    }
+    bad_any[sk + 31] = ba;
+    String line = "CALW " + String(sk) + " " + String(ba) + " " + String(done);
+    for (int k = 0; k < 8; k++) {
+      line += " " + String(bl[k]);
+    }
+    Serial.println(line);
+    digitalToggle(LED_GREEN);
+  }
+  const int32_t last = sk - 1; // the last s measured
+  int32_t a, b;
+  if (!stopped) {
+    if (longest_clean(-31, last, [](int32_t k) { return bad_any[k + 31] != 0; }, a, b)) {
+      Serial.println("CALW: all lines clean s" + String(a) + "..s" + String(b) + " (" + String(b - a + 1) + " values)");
+    }
+    else {
+      Serial.println("CALW: no common clean s");
+    }
+  }
+  // per line
+  int32_t mid[8] = {};
+  int bad_k = -1;
+  String note;
+  for (int k = 0; k < 8 && !stopped; k++) {
+    if (!(used >> k & 1)) {
+      continue;
+    }
+    if (!longest_clean(-31, last, [k](int32_t x) { return bad_line[x + 31][k] != 0; }, a, b)) {
+      bad_k = k;
+      break;
+    }
+    mid[k] = a + (b - a) / 2;
+    Serial.println("CALW: IO" + String(k) + " clean s" + String(a) + "..s" + String(b) + " (" + String(b - a + 1) + " values), middle s" + String(mid[k]));
+    if (a == -31 || b == 31) {
+      note = ", a run reaches the end of the sweep: its real middle may lie beyond";
+    }
+  }
+  if (stopped || bad_k >= 0) {
+    for (int k = 0; k < 8; k++) {
+      au_set_delay(old_taps[k], 1 << k);
+    }
+    au_set_delay(old_clk, 0, true);
+    Serial.println(stopped ? String("CALW: stopped, taps set back") : "CALW: no clean s on IO" + String(bad_k) + ", taps set back");
+  }
+  else {
+    // CLK tap = -(earliest middle), data tap = middle + CLK tap
+    int32_t lo = 31;
+    for (int k = 0; k < 8; k++) {
+      if ((used >> k & 1) && mid[k] < lo) {
+        lo = mid[k];
+      }
+    }
+    uint32_t clk_tap = lo < 0 ? -lo : 0;
+    uint32_t d[8];
+    for (int k = 0; k < 8; k++) {
+      int32_t v = (used >> k & 1) ? mid[k] + (int32_t)clk_tap : mid[0] + (int32_t)clk_tap;
+      if (v > 31) {
+        v = 31;
+        note += ", a data tap was limited to 31";
+      }
+      d[k] = v;
+    }
+    au_set_delay(clk_tap, 0, true);
+    for (int k = 0; k < 8; k++) {
+      au_set_delay(d[k], 1 << k);
+    }
+    // the same as -i settings: j<c>, then one i<d>:<mask> per tap value
+    String taps, opts = "j" + String(clk_tap);
+    uint8_t seen = 0;
+    for (int k = 0; k < 8; k++) {
+      taps += " " + String(d[k]);
+      if (seen >> k & 1) {
+        continue;
+      }
+      uint8_t mask = 0;
+      for (int j = k; j < 8; j++) {
+        if (d[j] == d[k]) {
+          mask |= 1 << j;
+        }
+      }
+      seen |= mask;
+      opts += ",i" + String(d[k]) + (mask == 0xFF ? String("") : ":" + String(mask, HEX));
+    }
+    Serial.println("CALW: set CLK tap " + String(clk_tap) + ", data taps" + taps + " (-i " + opts + ")" + note);
+  }
+  if (read_status(st, true)) {
+    print_taps(st);
+  }
+  Serial.println("CALW END");
+}
