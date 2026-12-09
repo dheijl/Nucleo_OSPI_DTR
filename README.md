@@ -167,7 +167,7 @@ order; Macronix mode swaps byte pairs in octal DTR).
 | `o<n>`   | `r<n>` repeats transfer n (its data, and seed in `m1`/`m2`) on every iteration; `o0` off (default) |
 | `v<n>`   | `v1`: hex of the data after each loopback error          |
 | `m<n>`   | what `r<n>` runs: `m0` loopback (default), `m1` PRBS read only, `m2` PRBS write only, `m3` loopback with the PRBS bytes (no address phase) |
-| `u<n>`   | FIFO access in the data phase: `u0` HAL, a byte at a time (default; CLK stalls between data cycles), `u1` 32-bit, 16 bytes per FIFO check (CLK runs continuously up to 80 MHz; `r<n>` then prints FIFO stall counts, see below), `u2` MDMA (data phases of 32 bytes and more, shorter ones as `u1`; see "u2: MDMA"), `u3` MDMA with a quiet wait (CPU off the bus for 90 % of the data phase) |
+| `u<n>`   | FIFO access in the data phase: `u0` HAL, a byte at a time (default; CLK stalls between data cycles), `u1` 32-bit, 16 bytes per FIFO check (`r<n>` then prints FIFO stall counts, see below; CLK still stalls, reads a lot from 75 MHz, writes a little: see "Same length test with `u1`" under "u2: MDMA"), `u2` MDMA (data phases of 32 bytes and more, shorter ones as `u1`; with `b2 x32 a2` CLK runs continuously in both directions up to 90 MHz; see "u2: MDMA"), `u3` MDMA with a quiet wait (CPU off the bus for 90 % of the data phase) |
 | `b<n>`   | MDMA accesses with `u2`/`u3`: `b0` single 32-bit, `b1` 4-beat bursts on the SRAM side, `b2` 4-beat bursts on both sides, also on `DR` (default; see "u2: MDMA"), `b3` 8-beat bursts on both sides for 32-byte read requests (`x32`), otherwise as `b2` |
 | `a<n>`   | MDMA writes whose length isn't a multiple of 4 (`u2`/`u3`): `a0` chained byte step for the last 1..3 bytes, `a1` 16-bit accesses for even lengths, one block (slower than the bus), `a2` (default) the CPU writes the first n % 4 + 16 bytes, the MDMA the rest (see "Write tail") |
 | `x<n>`   | MDMA bytes per read request with `u2`/`u3`: `x16` (= FIFO threshold) or `x32` (default; see "32-byte read requests") |
@@ -404,7 +404,11 @@ lines without a WRITE error; 110 MHz 3 WRITE failures in 1000 lines (a 0
 read as 1 on IO4/IO5). 70 MHz `q1 k1 y96 e1`: 1000/1000 in both
 directions.
 
-Recommended settings per CLK rate:
+Recommended settings per CLK rate, **as of 2026-12-06** (HAL access `u0`,
+CLK stalling, Au input delay not calibrated yet). For the current settings
+(MDMA `u2`, continuous CLK, calibrated Au taps, 2026-12-09) see "What this
+means in practice" at the end, or AlchitryAuTests `nucleo_ospi_dtr/README.md`,
+"Recommended settings per CLK rate":
 
 | CLK     | MB/s | settings (`l8 q1`, `w196`) | likely window | data | setup | basis |
 | ------- | ---- | -------------------------- | ------------- | ---- | ----- | ----- |
@@ -915,6 +919,26 @@ IO0** (`-i f90,l8,q1,k1,y63,u1,j15,i0:1,i4:2,i18:4,i5:8,i10:10,i8:a0,i22:40`;
 IO0's write window is 2 taps). Details: AlchitryAuTests
 `nucleo_ospi_dtr/README.md`, "Second run: IO1 and IO4 twisted with GND".
 
+**Update 2026-12-09:** `u1` turned out not to keep CLK running either:
+reads stall about 1 us per extra 192 bytes from 75 MHz, writes a little
+(see "u2: MDMA", "Same length test with `u1`"). With MDMA (`u2 b2 x32 a2`) CLK runs
+continuously in both directions up to 90 MHz, and `autocal.py --access u2`
+recalibrated all three rates on the same wiring; each passed 20,000,000
+loop transfers and 5,000,000 PRBS writes:
+
+| CLK    | `-i` | reads: clean `y` (harvested) | IO0 write window |
+| ------ | ---- | ---------------------------- | ---------------- |
+| 75 MHz | `f75,l8,q1,k1,y69,u2,b2,x32,a2,j17,i0:1,i4:2,i17:4,i5:8,i10:10,i8:20,i19:40,i7:80` | `y43..y95` (53) | 22 taps |
+| 80 MHz | **`f80,l8,q1,k1,y62,u2,b2,x32,a2,j16,i0:1,i4:a,i17:4,i10:10,i7:a0,i21:40`** | `y41..y83` (43) | 14 taps |
+| 90 MHz | `f90,l8,q1,k1,y60,u2,b2,x32,a2,j15,i0:1,i4:2,i17:4,i3:8,i10:10,i8:20,i22:40,i7:80` | `y59..y61` (3) | 3 taps |
+
+**80 MHz (160 MB/s) is the rate to use, with margin on both sides**; 75
+and 80 MHz barely changed from `u1`. At 90 MHz the read window shrank from
+10 to 3 `y` values: the `u1` stalls had helped the reads there. 90 MHz
+passes, without margin (`j17` 1.7e-5, IO0). Writes barely changed, as `u1`
+writes stalled much less. Details: AlchitryAuTests
+`nucleo_ospi_dtr/README.md`, "Third run: MDMA (`u2`), continuous clock".
+
 **1. Use DQS for reads.** Without DQS the H7 samples on its own clock, after
 the round trip CLK out -> device clock-to-out (3-8 ns on the Au) -> wires
 back, while a DTR transfer at 100 MHz lasts 5 ns. The delay block has to
@@ -994,6 +1018,9 @@ not other settings.
 
 Since then (2026-12-08, see the update at the top of this section), with
 the write calibration done and GND wires twisted with IO1 and IO4 as well:
-80 MHz is clean with continuous CLK and margin to spare, 90 MHz is clean
-without margin (IO0 writes). Every GND wire twisted with the worst line
-moved the limit up: the ground return limits this setup.
+80 MHz is clean with margin to spare, 90 MHz is clean without margin
+(IO0 writes). Every GND wire twisted with the worst line moved the limit
+up: the ground return limits this setup. Those 2026-12-08 results were
+with `u1`, which still stalled CLK; recalibrated with MDMA (`u2`, a truly
+continuous CLK, 2026-12-09) the conclusion holds: 80 MHz with margin
+(`y62`), 90 MHz passing with 3 `y` values and 3 IO0 write taps.
