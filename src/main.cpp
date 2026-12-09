@@ -7,13 +7,8 @@
 // what was sent and received as "TX: <hex>" / "RX: <hex>" lines on Serial (the
 // ST-LINK virtual COM port, 115200 baud).
 //
-// Transaction format (README.md, "Transaction format"): the instruction is
-// always 8 SDR cycles on IO0, and the opcode tells the Au how many lines the
-// data uses. The data is DTR. Reads have 8 dummy cycles: the Au design has
-// that number built in (DUMMY in alchitry_top.sv), so d<n> with another
-// value shifts the read data. Writes send 1 byte more than the data (2 on 8
-// lines, to keep the length even): the Au stores each data cycle at the
-// falling edge after it, so it needs one more cycle after the last data.
+// Transaction format: see lib/au_ospi/au_ospi.h and README.md.
+// The OCTOSPI itself (clock, delay block, data phases): lib/ospi_host.
 //
 // Serial commands (end with a newline):
 //   f<MHz>   set CLK, e.g. "f50" (whole MHz, 2..ospi::MAX_CLK_MHZ)
@@ -38,7 +33,7 @@
 //            up to 80 MHz), u2 = MDMA (data phases of 32 bytes and more;
 //            shorter ones as u1), u3 = MDMA, but the CPU doesn't poll during
 //            the first 90 % of the data phase (r<n> then prints no FIFO line,
-//            only the TIME line, see PhaseTime)
+//            only the TIME line, see ospi::PhaseTime)
 //   b<n>     MDMA accesses (u2/u3): b0 = single 32-bit accesses, b1 =
 //            4-beat bursts on the SRAM side, b2 = also on DR (default),
 //            b3 = 8-beat bursts on both sides on 32-byte read requests (x32)
@@ -47,7 +42,7 @@
 //   a<n>     MDMA writes whose length isn't a multiple of 4 (u2/u3): a0 =
 //            chained byte step for the last 1..3 bytes, a1 = 16-bit
 //            accesses for even lengths, a2 = the CPU writes the first
-//            n % 4 + 16 bytes (default), see cfg.mdma_tail in ospi_host.cpp
+//            n % 4 + 16 bytes (default), see ospi::Config::mdma_tail
 //   t        do one transaction now, without waiting for DRQ (scope checks)
 //   ?        print the current settings
 //
@@ -57,7 +52,7 @@
 //            reads it back with a loop read and compares. Any character
 //            received stops the run. Prints only errors, a progress line
 //            per second and a summary (see loop_run for the format).
-//   n<n>     bytes per loopback transfer, even, 2..256 (default 256)
+//   n<n>     bytes per loopback transfer, even, 2..MAX_LEN (256, default)
 //   z<n>     seed for the loopback data (default 1); transfer i of a run
 //            gets the same data for the same seed and length
 //   o<n>     r<n> repeats transfer n (its data, and its seed in m1/m2)
@@ -78,7 +73,7 @@
 //            also counts bad reads per IO line (see pattern_fill)
 //   g<L>     cp<n> reads the real bytes +-L around the IO1 crosstalk
 //            failure (seed 1 transfer 4366010 byte 171) in random
-//            surroundings instead; g0 = off (default; see context_fill).
+//            surroundings instead; g0 = off (default; see context_cmd).
 //            g<before>:<after>[:<k>[:<hex>]]: an uneven context, byte
 //            171+k (signed) inverted, or only the lines in the hex mask
 //   h<seed>:<i>   harvesting: add transfer i of seed <seed> (its loopback
@@ -269,16 +264,8 @@ static void transaction()
   }
   digitalWrite(LED_RED, LOW);
 #ifdef DEBUG
-  Serial.print("TX: ");
-  for (size_t i = 0; i < count; i++) {
-    print_hex(txbuf[i]);
-  }
-  Serial.println();
-  Serial.print("RX: ");
-  for (size_t i = 0; i < count; i++) {
-    print_hex(rxbuf[i]);
-  }
-  Serial.println();
+  print_bytes("TX: ", txbuf, count);
+  print_bytes("RX: ", rxbuf, count);
 #endif
   auto tt = et - st;
   Serial.println("Elapsed: " + String(tt) + " micros for " + String(2 * count) + " bytes, per byte: " + String((float)tt / (float)(2 * count), 3) + " micros");
@@ -318,7 +305,72 @@ void print_settings()
   }
   Serial.println("Bus: " + String(ospi::cfg.lines) + " line(s) DTR, " + String(au::cfg.dummy) + " dummy cycles, DQS " + (au::cfg.dqs ? "on" : "off") + ", delay block " + dly + ", warmup " + String(au::cfg.warmup_bytes) + " bytes, write " + (echo_mode ? "echo" : "fox") + ", fill " + fill_names[(uint32_t)ospi::cfg.access]
                  + (ospi::cfg.access >= ospi::Access::Mdma ? String(" (") + burst_names[ospi::cfg.mdma_burst] + ", read request " + String(ospi::cfg.mdma_rd_req) + " bytes, write tail " + tail_names[ospi::cfg.mdma_tail] + ")" : String("")));
-  Serial.println("Loop: " + String(loop_len) + " bytes, seed " + String(loop_seed) + ", only " + String(loop_only) + ", dump " + (loop_dump ? "on" : "off") + ", mode " + mode_names[loop_mode]);
+  Serial.println("Loop: " + String(run_cfg.len) + " bytes, seed " + String(run_cfg.seed) + ", only " + String(run_cfg.only) + ", dump " + (run_cfg.dump ? "on" : "off") + ", mode " + mode_names[run_cfg.mode]);
+}
+
+// The simple settings: <cmd><n> with n checked by valid (nullptr: any n),
+// stored by set; then the OCTOSPI is set up again (restart: the delay
+// block) or the settings are printed. err is printed if n isn't valid.
+struct Setting {
+  char cmd;
+  bool (*valid)(uint32_t);
+  void (*set)(uint32_t);
+  bool restart;
+  const char* err;
+};
+
+static const Setting settings[] = {
+  { 'l', [](uint32_t v) { return v == 1 || v == 4 || v == 8; }, [](uint32_t v) { ospi::cfg.lines = v; }, false,
+    "bus width must be 1, 4 or 8" },
+  { 'd', [](uint32_t v) { return v <= 31; }, [](uint32_t v) { au::cfg.dummy = v; }, false,
+    "dummy cycles must be 0..31" },
+  { 'q', nullptr, [](uint32_t v) { au::cfg.dqs = v != 0; }, false, nullptr },
+  { 'k', [](uint32_t v) { return v >= 1 && v <= 12; }, [](uint32_t v) { ospi::cfg.delay_tap = v; }, true,
+    "delay block tap must be 1..12" },
+  { 'y', [](uint32_t v) { return v <= 128; }, [](uint32_t v) { ospi::cfg.delay = v; }, true,
+    "delay block setting must be 0..128" },
+  { 'w', [](uint32_t v) { return v <= au::WARMUP_MAX && v % 2 == 0; }, [](uint32_t v) { au::cfg.warmup_bytes = v; }, false,
+    "warmup bytes must be even, 0..196" },
+  { 'e', nullptr, [](uint32_t v) { echo_mode = v != 0; }, false, nullptr },
+  { 'u', [](uint32_t v) { return v <= (uint32_t)ospi::Access::MdmaQuiet; }, [](uint32_t v) { ospi::cfg.access = (ospi::Access)v; }, false,
+    "fill mode must be 0 (HAL), 1 (32-bit), 2 (MDMA) or 3 (MDMA, quiet wait)" },
+  { 'b', [](uint32_t v) { return v <= 3; }, [](uint32_t v) { ospi::cfg.mdma_burst = v; }, false,
+    "MDMA burst must be 0 (single), 1 (SRAM side), 2 (both sides) or 3 (8 beats on x32 reads)" },
+  { 'a', [](uint32_t v) { return v <= 2; }, [](uint32_t v) { ospi::cfg.mdma_tail = v; }, false,
+    "MDMA write tail must be 0 (chained byte step), 1 (16-bit accesses for even lengths) or 2 (CPU writes the head)" },
+  { 'x', [](uint32_t v) { return v == 16 || v == 32; }, [](uint32_t v) { ospi::cfg.mdma_rd_req = v; }, false,
+    "MDMA read request must be 16 or 32 bytes" },
+  { 'n', [](uint32_t v) { return v >= 2 && v <= MAX_LEN && v % 2 == 0; }, [](uint32_t v) { run_cfg.len = v; }, false,
+    "loop bytes must be even, 2..256" },
+  { 'z', nullptr, [](uint32_t v) { run_cfg.seed = v; }, false, nullptr },
+  { 'o', nullptr, [](uint32_t v) { run_cfg.only = v; }, false, nullptr },
+  { 'v', nullptr, [](uint32_t v) { run_cfg.dump = v != 0; }, false, nullptr },
+  { 'm', [](uint32_t v) { return v <= MODE_LOOP_PRBS; }, [](uint32_t v) { run_cfg.mode = v; }, false,
+    "mode must be 0 (loop), 1 (PRBS read), 2 (PRBS write) or 3 (loop, PRBS data)" },
+};
+
+// a simple setting (see settings); false if cmd isn't one
+static bool apply_setting(char cmd, uint32_t v)
+{
+  for (const Setting& s : settings) {
+    if (s.cmd != cmd) {
+      continue;
+    }
+    if (s.valid && !s.valid(v)) {
+      Serial.println(s.err);
+    }
+    else {
+      s.set(v);
+      if (s.restart) {
+        set_clk(ospi::cfg.clk_mhz); // re-init with the new delay
+      }
+      else {
+        print_settings();
+      }
+    }
+    return true;
+  }
+  return false;
 }
 
 // check commands entered on serial port (see the top of this file);
@@ -342,95 +394,6 @@ static bool poll_commands()
     case 'f':
       set_clk(v);
       break;
-    case 'l':
-      if (v == 1 || v == 4 || v == 8) {
-        ospi::cfg.lines = v;
-        print_settings();
-      }
-      else {
-        Serial.println("bus width must be 1, 4 or 8");
-      }
-      break;
-    case 'd':
-      if (v <= 31) {
-        au::cfg.dummy = v;
-        print_settings();
-      }
-      else {
-        Serial.println("dummy cycles must be 0..31");
-      }
-      break;
-    case 'q':
-      au::cfg.dqs = v != 0;
-      print_settings();
-      break;
-    case 'k':
-      if (v >= 1 && v <= 12) {
-        ospi::cfg.delay_tap = v;
-        set_clk(ospi::cfg.clk_mhz); // re-init with the new delay
-      }
-      else {
-        Serial.println("delay block tap must be 1..12");
-      }
-      break;
-    case 'y':
-      if (v <= 128) {
-        ospi::cfg.delay = v;
-        set_clk(ospi::cfg.clk_mhz); // re-init with the new delay
-      }
-      else {
-        Serial.println("delay block setting must be 0..128");
-      }
-      break;
-    case 'w':
-      if (v <= 196 && v % 2 == 0) {
-        au::cfg.warmup_bytes = v;
-        print_settings();
-      }
-      else {
-        Serial.println("warmup bytes must be even, 0..196");
-      }
-      break;
-    case 'e':
-      echo_mode = v != 0;
-      print_settings();
-      break;
-    case 'u':
-      if (v <= (uint32_t)ospi::Access::MdmaQuiet) {
-        ospi::cfg.access = (ospi::Access)v;
-        print_settings();
-      }
-      else {
-        Serial.println("fill mode must be 0 (HAL), 1 (32-bit), 2 (MDMA) or 3 (MDMA, quiet wait)");
-      }
-      break;
-    case 'b':
-      if (v <= 3) {
-        ospi::cfg.mdma_burst = v;
-        print_settings();
-      }
-      else {
-        Serial.println("MDMA burst must be 0 (single), 1 (SRAM side), 2 (both sides) or 3 (8 beats on x32 reads)");
-      }
-      break;
-    case 'a':
-      if (v <= 2) {
-        ospi::cfg.mdma_tail = v;
-        print_settings();
-      }
-      else {
-        Serial.println("MDMA write tail must be 0 (chained byte step), 1 (16-bit accesses for even lengths) or 2 (CPU writes the head)");
-      }
-      break;
-    case 'x':
-      if (v == 16 || v == 32) {
-        ospi::cfg.mdma_rd_req = v;
-        print_settings();
-      }
-      else {
-        Serial.println("MDMA read request must be 16 or 32 bytes");
-      }
-      break;
     case 'i':
       set_input_delay(line + 1, false);
       break;
@@ -443,61 +406,17 @@ static bool poll_commands()
     case '?':
       print_settings();
       break;
-    case 'n':
-      if (v >= 2 && v <= 256 && v % 2 == 0) {
-        loop_len = v;
-        print_settings();
-      }
-      else {
-        Serial.println("loop bytes must be even, 2..256");
-      }
+    case 'g':
+      context_cmd(line + 1);
       break;
-    case 'z':
-      loop_seed = v;
-      print_settings();
-      break;
-    case 'g': {
-      // g<L> | g<before>:<after>[:<k>]
-      const char* c1 = strchr(line + 1, ':');
-      ctx_ko = false;
-      if (!c1) {
-        pat_ctx = v != 0;
-        ctx_before = ctx_after = v;
-      }
-      else {
-        pat_ctx = true;
-        ctx_before = v;
-        ctx_after = strtoul(c1 + 1, nullptr, 10);
-        const char* c2 = strchr(c1 + 1, ':');
-        if (c2) {
-          ctx_ko = true;
-          ctx_ko_at = strtol(c2 + 1, nullptr, 10);
-          const char* c3 = strchr(c2 + 1, ':');
-          ctx_ko_mask = c3 ? (uint8_t)strtoul(c3 + 1, nullptr, 16) : 0xFF;
-        }
-      }
-      Serial.println("cp context: " + context_desc());
-      break;
-    }
     case 'h':
       harvest_cmd(line + 1);
       break;
-    case 'o':
-      loop_only = v;
-      print_settings();
-      break;
-    case 'v':
-      loop_dump = v != 0;
-      print_settings();
-      break;
-    case 'm':
-      if (v <= MODE_LOOP_PRBS) {
-        loop_mode = v;
-        print_settings();
-      }
-      else {
-        Serial.println("mode must be 0 (loop), 1 (PRBS read), 2 (PRBS write) or 3 (loop, PRBS data)");
-      }
+    case 'r':
+    case 'c':
+      break; // below, after the warmup flag
+    default:
+      apply_setting(line[0], v);
       break;
     }
     if (line[0] != 0 && strchr("fldqkyw", line[0])) {
@@ -545,6 +464,29 @@ static bool wait_sdata()
   digitalWrite(LED_YELLOW, LOW);
   Serial.println(drq ? "AU data ready" : "Transaction without DRQ");
   return drq;
+}
+
+// a character received: drain the input, return true (stops runs and
+// calibrations)
+bool stop_requested()
+{
+  if (!Serial.available()) {
+    return false;
+  }
+  while (Serial.available()) {
+    Serial.read();
+  }
+  return true;
+}
+
+// <prefix><hex bytes>
+void print_bytes(const char* prefix, const uint8_t* p, uint32_t n)
+{
+  Serial.print(prefix);
+  for (uint32_t k = 0; k < n; k++) {
+    print_hex(p[k]);
+  }
+  Serial.println();
 }
 
 void print_hex(uint8_t x)

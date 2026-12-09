@@ -11,3 +11,5 @@ extern const char* const burst_names[];
 extern const char* const tail_names[];
 void print_hex(uint8_t x);
 void print_hex32(uint32_t x);
+void print_bytes(const char* prefix, const uint8_t* p, uint32_t n); // <prefix><hex>, newline
+bool stop_requested(); // a character received (drained): stop a run

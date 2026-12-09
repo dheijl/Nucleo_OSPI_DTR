@@ -5,15 +5,7 @@
 #include "au_ospi.h"
 #include "console.h"
 
-// loopback test settings (n, z, v, m)
-uint32_t loop_len = 256;
-uint32_t loop_seed = 1;
-bool pat_ctx = false;     // g...: cp<n> reads real context instead of the 12 buffers
-uint32_t ctx_before = 0;  //   real bytes before byte 171
-uint32_t ctx_after = 0;   //   and after it
-bool ctx_ko = false;      //   one context byte inverted:
-int32_t ctx_ko_at = 0;    //   at 171 + this
-uint8_t ctx_ko_mask = 0xFF; //  these bits of it (XOR)
+ContextConfig ctx_cfg;
 Harvested harv[HARV_MAX];
 uint32_t harv_count = 0;
 
@@ -27,8 +19,8 @@ static uint32_t mix32(uint32_t x)
   return x;
 }
 
-// the data of transfer i: xorshift32, seeded from loop_seed and i
-static void loop_data_seed(uint32_t seed, uint32_t i, uint8_t* p, uint32_t n)
+// the loopback data of transfer i: xorshift32, seeded from seed and i
+void loop_data(uint32_t seed, uint32_t i, uint8_t* p, uint32_t n)
 {
   uint32_t s = mix32(seed * 0x9E3779B9U + i);
   if (s == 0) {
@@ -44,21 +36,11 @@ static void loop_data_seed(uint32_t seed, uint32_t i, uint8_t* p, uint32_t n)
   }
 }
 
-void loop_data(uint32_t i, uint8_t* p, uint32_t n)
-{
-  loop_data_seed(loop_seed, i, p, n);
-}
-
 // The seed of transfer i (the Au maps 0 like prbs_fill), made usable by
 // au::valid_seed: even, and not in the top 1 KB.
 uint32_t xfer_seed_of(uint32_t seed, uint32_t i)
 {
   return au::valid_seed(mix32(seed * 0x9E3779B9U + i));
-}
-
-uint32_t xfer_seed(uint32_t i)
-{
-  return xfer_seed_of(loop_seed, i);
 }
 
 // the data of harvested transfer k: what it sent when it failed
@@ -69,7 +51,7 @@ void harvest_fill(uint32_t k, uint8_t* p, uint32_t n)
     au::prbs_fill(xfer_seed_of(h.seed, h.i), p, n);
   }
   else {
-    loop_data_seed(h.seed, h.i, p, n);
+    loop_data(h.seed, h.i, p, n);
   }
 }
 
@@ -130,7 +112,6 @@ void harvest_cmd(const char* a)
 //     lines, or one line, switch (00 -> FF, FF -> 00, 00 -> line l,
 //     FF -> all but line l).
 constexpr uint32_t PAT_CHUNKS = 144;
-
 
 static void pattern_chunk(uint32_t c, uint8_t* t)
 {
@@ -234,19 +215,18 @@ static void pattern_generic(uint32_t k, uint8_t* p)
 constexpr uint32_t CTX_T = 4366010;
 constexpr uint32_t CTX_BYTE = 171;
 
-
 static void context_fill(uint32_t k, uint8_t* p)
 {
   static uint8_t real[PAT_LEN];
-  loop_data_seed(1, CTX_T, real, PAT_LEN);
-  loop_data_seed(0xBAC60000U + k, 0, p, PAT_LEN); // the surroundings
-  const uint32_t a = ctx_before >= CTX_BYTE ? 0 : CTX_BYTE - ctx_before;
-  const uint32_t b = CTX_BYTE + ctx_after >= PAT_LEN ? PAT_LEN - 1 : CTX_BYTE + ctx_after;
+  loop_data(1, CTX_T, real, PAT_LEN);
+  loop_data(0xBAC60000U + k, 0, p, PAT_LEN); // the surroundings
+  const uint32_t a = ctx_cfg.before >= CTX_BYTE ? 0 : CTX_BYTE - ctx_cfg.before;
+  const uint32_t b = CTX_BYTE + ctx_cfg.after >= PAT_LEN ? PAT_LEN - 1 : CTX_BYTE + ctx_cfg.after;
   memcpy(p + a, real + a, b - a + 1);
-  if (ctx_ko) {
-    const int32_t at = (int32_t)CTX_BYTE + ctx_ko_at;
+  if (ctx_cfg.ko) {
+    const int32_t at = (int32_t)CTX_BYTE + ctx_cfg.ko_at;
     if (at >= 0 && at < (int32_t)PAT_LEN) {
-      p[at] = real[at] ^ ctx_ko_mask;
+      p[at] = real[at] ^ ctx_cfg.ko_mask;
     }
   }
 }
@@ -254,13 +234,13 @@ static void context_fill(uint32_t k, uint8_t* p)
 // "bytes 167..175 real (C7 50 81 FC [01] DB FE 0F AB), byte 168 inverted"
 String context_desc()
 {
-  if (!pat_ctx) {
+  if (!ctx_cfg.on) {
     return "off (the 12 buffers)";
   }
   static uint8_t real[PAT_LEN];
-  loop_data_seed(1, CTX_T, real, PAT_LEN);
-  const uint32_t a = ctx_before >= CTX_BYTE ? 0 : CTX_BYTE - ctx_before;
-  const uint32_t b = CTX_BYTE + ctx_after >= PAT_LEN ? PAT_LEN - 1 : CTX_BYTE + ctx_after;
+  loop_data(1, CTX_T, real, PAT_LEN);
+  const uint32_t a = ctx_cfg.before >= CTX_BYTE ? 0 : CTX_BYTE - ctx_cfg.before;
+  const uint32_t b = CTX_BYTE + ctx_cfg.after >= PAT_LEN ? PAT_LEN - 1 : CTX_BYTE + ctx_cfg.after;
   String d = "bytes " + String(a) + ".." + String(b) + " of seed 1 transfer " + String(CTX_T) + " real";
   if (b - a <= 16) {
     d += " (";
@@ -274,15 +254,15 @@ String context_desc()
     }
     d += ")";
   }
-  if (ctx_ko) {
-    d += ", byte " + String((int32_t)CTX_BYTE + ctx_ko_at);
-    if (ctx_ko_mask == 0xFF) {
+  if (ctx_cfg.ko) {
+    d += ", byte " + String((int32_t)CTX_BYTE + ctx_cfg.ko_at);
+    if (ctx_cfg.ko_mask == 0xFF) {
       d += " inverted";
     }
     else {
       d += " lines";
       for (uint32_t l = 0; l < 8; l++) {
-        if (ctx_ko_mask >> l & 1) {
+        if (ctx_cfg.ko_mask >> l & 1) {
           d += " IO" + String(l);
         }
       }
@@ -292,9 +272,34 @@ String context_desc()
   return d;
 }
 
-void pattern_fill(uint32_t k, uint8_t* p)
+// g<L> | g<before>:<after>[:<k>[:<hex>]]  (a: after the g)
+void context_cmd(const char* a)
 {
-  if (pat_ctx) {
+  const uint32_t v = strtoul(a, nullptr, 10);
+  const char* c1 = strchr(a, ':');
+  ctx_cfg.ko = false;
+  if (!c1) {
+    ctx_cfg.on = v != 0;
+    ctx_cfg.before = ctx_cfg.after = v;
+  }
+  else {
+    ctx_cfg.on = true;
+    ctx_cfg.before = v;
+    ctx_cfg.after = strtoul(c1 + 1, nullptr, 10);
+    const char* c2 = strchr(c1 + 1, ':');
+    if (c2) {
+      ctx_cfg.ko = true;
+      ctx_cfg.ko_at = strtol(c2 + 1, nullptr, 10);
+      const char* c3 = strchr(c2 + 1, ':');
+      ctx_cfg.ko_mask = c3 ? (uint8_t)strtoul(c3 + 1, nullptr, 16) : 0xFF;
+    }
+  }
+  Serial.println("cp context: " + context_desc());
+}
+
+void pattern_fill(uint32_t k, uint8_t* p, uint32_t seed)
+{
+  if (ctx_cfg.on) {
     context_fill(k, p);
     return;
   }
@@ -302,7 +307,7 @@ void pattern_fill(uint32_t k, uint8_t* p)
     pattern_generic(k, p);
     return;
   }
-  loop_data(0xC0DE0000U + k, p, PAT_LEN); // pseudo-random background
+  loop_data(seed, 0xC0DE0000U + k, p, PAT_LEN); // pseudo-random background
   p[0] = (uint8_t)~(1u << (k & 7));
   p[1] = 0xFF;
   uint32_t at = 2 + (k & 1);

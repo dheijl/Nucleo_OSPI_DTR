@@ -8,8 +8,25 @@
 #include "loop_test.h"
 #include "console.h"
 
+// the longest run of k in [lo, hi] with bad(k) == 0; false if none
+template <typename F>
+static bool longest_clean(int32_t lo, int32_t hi, F bad, int32_t& a, int32_t& b)
+{
+  int32_t best_a = 0, best_len = 0, run_len = 0;
+  for (int32_t k = lo; k <= hi; k++) {
+    run_len = bad(k) ? 0 : run_len + 1;
+    if (run_len > best_len) {
+      best_len = run_len;
+      best_a = k + 1 - run_len;
+    }
+  }
+  a = best_a;
+  b = best_a + best_len - 1;
+  return best_len > 0;
+}
+
 // Calibrate the delay block for reads: for y1..y128 at the current k, up to
-// per_y reads of loop_len bytes (a y stops early after 10 bad
+// per_y reads of run_cfg.len bytes (a y stops early after 10 bad
 // transfers or a failed transfer), then set y to the middle of the longest
 // run of y values without a bad transfer. Only reads depend on y.
 //  - c<n>: PRBS reads (fresh data per read, tests nothing else).
@@ -18,7 +35,7 @@
 //    write error would show at every y). 256 bytes, meant for 8 lines.
 //    Also counts the bad reads per IO line.
 //  - ch<n>: the same with the harvested transfers (harvest_fill) as the
-//    buffers, loop_len bytes each, per_y reads of each of them per y.
+//    buffers, run_cfg.len bytes each, per_y reads of each of them per y.
 // Any character received stops it (y is then left as it was). Output:
 //   CAL: k<k>, y1..y128, <per_y> PRBS|pattern reads of <n> bytes per y, ...
 //   CAL: k<k>, y1..y128, <per_y> reads of each of <h> harvested transfers ...
@@ -34,20 +51,17 @@ void calibrate(uint32_t per_y, CalSource src)
   if (per_y == 0) {
     per_y = src == CAL_HARVEST ? 100 : 1000;
   }
-  const uint32_t n = src == CAL_PATTERN ? PAT_LEN : loop_len;
+  const uint32_t n = src == CAL_PATTERN ? PAT_LEN : run_cfg.len;
   const uint32_t old_y = ospi::cfg.delay;
   if (src == CAL_HARVEST && harv_count == 0) {
     Serial.println("CAL: no harvested transfers (h<seed>:<i>), y stays " + String(old_y));
     Serial.println("CAL END");
     return;
   }
-  if (src == CAL_HARVEST) {
-    Serial.println("CAL: k" + String(ospi::cfg.delay_tap) + ", y1..y128, " + String(per_y) + " reads of each of " + String(harv_count) + " harvested transfers of " + String(n) + " bytes per y, " + String(ospi::cfg.lines) + " line(s), " + String(ospi::cfg.clk_mhz) + " MHz, DQS " + (au::cfg.dqs ? "on" : "off"));
-  }
-  else {
-    Serial.println("CAL: k" + String(ospi::cfg.delay_tap) + ", y1..y128, " + String(per_y) + (pattern ? " pattern" : " PRBS") + " reads of " + String(n) + " bytes per y, " + String(ospi::cfg.lines) + " line(s), " + String(ospi::cfg.clk_mhz) + " MHz, DQS " + (au::cfg.dqs ? "on" : "off"));
-  }
-  if (src == CAL_PATTERN && pat_ctx) {
+  const String what = src == CAL_HARVEST ? " reads of each of " + String(harv_count) + " harvested transfers of "
+                                         : String(pattern ? " pattern" : " PRBS") + " reads of ";
+  Serial.println("CAL: k" + String(ospi::cfg.delay_tap) + ", y1..y128, " + String(per_y) + what + String(n) + " bytes per y, " + String(ospi::cfg.lines) + " line(s), " + String(ospi::cfg.clk_mhz) + " MHz, DQS " + (au::cfg.dqs ? "on" : "off"));
+  if (src == CAL_PATTERN && ctx_cfg.on) {
     Serial.println("CAL: patterns: " + context_desc() + ", in " + String(CTX_VARIANTS) + " random surroundings");
   }
   if (src == CAL_PATTERN && ospi::cfg.lines != 8) {
@@ -58,10 +72,7 @@ void calibrate(uint32_t per_y, CalSource src)
   memset(txbuf, 0xff, sizeof(txbuf));
   uint32_t y;
   for (y = 1; y <= 128; y++) {
-    if (Serial.available()) {
-      while (Serial.available()) {
-        Serial.read();
-      }
+    if (stop_requested()) {
       stopped = true;
       break;
     }
@@ -73,11 +84,11 @@ void calibrate(uint32_t per_y, CalSource src)
     uint32_t per_line[8] = {};
     if (!pattern) {
       while (j < per_y) {
-        const char* kind = xfer_prbs_read(y * per_y + j, n, true);
+        const Kind kind = xfer_prbs_read(y * per_y + j, n, true);
         j++;
-        if (kind) {
+        if (kind != Kind::None) {
           b++;
-          if (b >= 10 || strcmp(kind, "XFER") == 0) {
+          if (b >= 10 || kind == Kind::Xfer) {
             break;
           }
         }
@@ -85,14 +96,14 @@ void calibrate(uint32_t per_y, CalSource src)
     }
     else {
       bool give_up = false;
-      const uint32_t nvar = src == CAL_HARVEST ? harv_count : pat_ctx ? CTX_VARIANTS : PAT_VARIANTS;
+      const uint32_t nvar = src == CAL_HARVEST ? harv_count : ctx_cfg.on ? CTX_VARIANTS : PAT_VARIANTS;
       for (uint32_t k = 0; k < nvar && !give_up; k++) {
         // txbuf[n..] stay 0xFF (write padding)
         if (src == CAL_HARVEST) {
           harvest_fill(k, txbuf, n);
         }
         else {
-          pattern_fill(k, txbuf);
+          pattern_fill(k, txbuf, run_cfg.seed);
         }
         if (!au::loop_write(txbuf, n)) {
           report_xfer(y);
@@ -137,28 +148,15 @@ void calibrate(uint32_t per_y, CalSource src)
     digitalToggle(LED_GREEN);
   }
   // the longest run of clean y values
-  uint32_t best_a = 0, best_len = 0, run_a = 0;
-  for (uint32_t k = 1; k < y; k++) {
-    if (bad[k] == 0) {
-      if (run_a == 0) {
-        run_a = k;
-      }
-      if (k - run_a + 1 > best_len) {
-        best_len = k - run_a + 1;
-        best_a = run_a;
-      }
-    }
-    else {
-      run_a = 0;
-    }
-  }
-  if (stopped || best_len == 0) {
+  int32_t best_a, best_b;
+  const bool clean = longest_clean(1, (int32_t)y - 1, [](int32_t k) { return bad[k] != 0; }, best_a, best_b);
+  if (stopped || !clean) {
     ospi::cfg.delay = old_y;
     String why = stopped ? String("stopped") : "no clean y at k" + String(ospi::cfg.delay_tap);
     Serial.println("CAL: " + why + ", y stays " + String(old_y));
   }
   else {
-    uint32_t best_b = best_a + best_len - 1;
+    const int32_t best_len = best_b - best_a + 1;
     ospi::cfg.delay = (best_a + best_b) / 2;
     String note;
     if (best_b == 128) {
@@ -228,53 +226,34 @@ static uint8_t bad_lines(uint8_t bits)
   return bits ? 0x01 : 0;
 }
 
-uint8_t active_lines() { return ospi::cfg.lines == 8 ? 0xFF : ospi::cfg.lines == 4 ? 0x0F : 0x01; }
+static uint8_t active_lines() { return ospi::cfg.lines == 8 ? 0xFF : ospi::cfg.lines == 4 ? 0x0F : 0x01; }
 
-// One PRBS write (of the given seed) for the write calibration, then the Au's status. Returns
-// the IO lines with bad bits (0 = clean); a failed transfer, a lost write or
-// a wrong seed counts for all lines.
+// One PRBS write (of the given seed) for the write calibration, then the
+// Au's status (prbs_write_checked). Returns the IO lines with bad bits (0 =
+// clean); a failed transfer, an unknown result or a wrong seed counts for
+// all lines.
 static uint8_t cal_write(uint32_t seed, uint32_t n)
 {
-  au::prbs_fill(seed, txbuf, n);
-  if (!au::prbs_write(seed, txbuf, n)) {
+  au::AuStatus st;
+  switch (prbs_write_checked(seed, n, st)) {
+  case WriteCheck::Ok:
+    return 0;
+  case WriteCheck::Xfer:
     ospi::abort();
     return active_lines();
-  }
-  au::AuStatus st;
-  if (au::read_status(st, false) && st.seed == seed && st.cnt == n && st.bad == 0) {
-    return 0;
-  }
-  // only believe a bad status that reads the same twice
-  if (!au::read_status(st, true) || st.seed != seed) {
+  case WriteCheck::Unknown:
+  case WriteCheck::Seed:
     return active_lines();
+  case WriteCheck::Bad:
+    break;
   }
-  if (st.cnt == n && st.bad == 0) {
-    return 0;
-  }
-  uint8_t m = bad_lines(st.bits);
+  const uint8_t m = bad_lines(st.bits);
   return m ? m : active_lines();
-}
-
-// the longest run of k in [lo, hi] with bad(k) == 0; false if none
-template <typename F>
-static bool longest_clean(int32_t lo, int32_t hi, F bad, int32_t& a, int32_t& b)
-{
-  int32_t best_a = 0, best_len = 0, run_len = 0;
-  for (int32_t k = lo; k <= hi; k++) {
-    run_len = bad(k) ? 0 : run_len + 1;
-    if (run_len > best_len) {
-      best_len = run_len;
-      best_a = k + 1 - run_len;
-    }
-  }
-  a = best_a;
-  b = best_a + best_len - 1;
-  return best_len > 0;
 }
 
 // Calibrate the Au's write sampling, per IO line: for skew s = -31..31 (see
 // au::set_skew; all lines move together), up to per_s PRBS writes of
-// loop_len bytes, each followed by a status read that tells which lines had
+// run_cfg.len bytes, each followed by a status read that tells which lines had
 // bad bits. Each line gets its own longest clean run of s and its middle;
 // then the CLK tap goes to minus the earliest middle and each line's data
 // tap to its middle plus the CLK tap (the line with the earliest middle gets
@@ -300,7 +279,7 @@ void calibrate_write(uint32_t per_s, bool harvested)
   if (per_s == 0) {
     per_s = harvested ? 100 : 1000;
   }
-  const uint32_t n = loop_len;
+  const uint32_t n = run_cfg.len;
   const uint8_t used = active_lines();
   if (harvested) {
     uint32_t loops = 0;
@@ -313,11 +292,10 @@ void calibrate_write(uint32_t per_s, bool harvested)
       Serial.println("CALW END");
       return;
     }
-    Serial.println("CALW: s-31..s31 (data tap - CLK tap), " + String(per_s) + " writes of each of " + String(harv_count) + " harvested PRBS transfers of " + String(n) + " bytes per s, " + String(ospi::cfg.lines) + " line(s), " + String(ospi::cfg.clk_mhz) + " MHz, fill " + fill_names[(uint32_t)ospi::cfg.access] + ", per line");
   }
-  else {
-    Serial.println("CALW: s-31..s31 (data tap - CLK tap), " + String(per_s) + " PRBS writes of " + String(n) + " bytes per s, " + String(ospi::cfg.lines) + " line(s), " + String(ospi::cfg.clk_mhz) + " MHz, fill " + fill_names[(uint32_t)ospi::cfg.access] + ", per line");
-  }
+  const String what = harvested ? " writes of each of " + String(harv_count) + " harvested PRBS transfers of "
+                                : String(" PRBS writes of ");
+  Serial.println("CALW: s-31..s31 (data tap - CLK tap), " + String(per_s) + what + String(n) + " bytes per s, " + String(ospi::cfg.lines) + " line(s), " + String(ospi::cfg.clk_mhz) + " MHz, fill " + fill_names[(uint32_t)ospi::cfg.access] + ", per line");
   const uint32_t total = harvested ? per_s * harv_count : per_s; // writes per s
   au::warmup();
   au::AuStatus st = {};
@@ -337,10 +315,7 @@ void calibrate_write(uint32_t per_s, bool harvested)
   memset(txbuf, 0xff, sizeof(txbuf)); // the write padding stays 0xFF
   int32_t sk;
   for (sk = -31; sk <= 31; sk++) {
-    if (Serial.available()) {
-      while (Serial.available()) {
-        Serial.read();
-      }
+    if (stop_requested()) {
       stopped = true;
       break;
     }

@@ -3,33 +3,28 @@
 
 #include "loop_test.h"
 #include "ospi_host.h"
-#include "au_ospi.h"
 #include "test_data.h"
 #include "console.h"
 
-// 256 bytes + the write padding (2 bytes on 8 lines)
-uint8_t txbuf[260];
-uint8_t rxbuf[260];
-uint8_t rxbuf2[260]; // loopback: second read after an error
+uint8_t txbuf[BUF_LEN];
+uint8_t rxbuf[BUF_LEN];
+uint8_t rxbuf2[BUF_LEN];
 
-uint32_t loop_only = 0; // o<n>: repeat transfer n, 0 = off
-bool loop_dump = false;
-uint32_t loop_mode = MODE_LOOP;
+RunConfig run_cfg;
 const char* const mode_names[] = { "loop", "PRBS read", "PRBS write", "loop with PRBS data" };
 
-static void print_bytes(const char* prefix, const uint8_t* p, uint32_t n)
+// the kinds' names in the ERR lines (index: Kind)
+static const char* const kind_names[] = { "", "READ", "WRITE", "READ2", "SEED", "STATUS", "XFER" };
+
+uint32_t xfer_seed(uint32_t i)
 {
-  Serial.print(prefix);
-  for (uint32_t k = 0; k < n; k++) {
-    print_hex(p[k]);
-  }
-  Serial.println();
+  return xfer_seed_of(run_cfg.seed, i);
 }
 
 // One error line:
 //   ERR <i> <kind>: <bad> bytes wrong (<first>..<last>), byte <first> got xx want yy, bits xx[, <shape>]
 // bits: all bits that were wrong in any byte, ORed (8 lines: bit n = IOn).
-static void loop_report(uint32_t i, const char* kind, const uint8_t* got, const uint8_t* want, uint32_t n)
+static void loop_report(uint32_t i, Kind kind, const uint8_t* got, const uint8_t* want, uint32_t n)
 {
   uint32_t first = n, last = 0, bad = 0;
   uint8_t bits = 0;
@@ -52,7 +47,7 @@ static void loop_report(uint32_t i, const char* kind, const uint8_t* got, const 
     late = late && got[k] == want[k - 1];
     early = early && (k + 1 >= n || got[k] == want[k + 1]);
   }
-  Serial.print("ERR " + String(i) + " " + kind + ": " + String(bad) + " bytes wrong (" + String(first) + ".." + String(last) + "), byte " + String(first) + " got ");
+  Serial.print("ERR " + String(i) + " " + kind_names[(int)kind] + ": " + String(bad) + " bytes wrong (" + String(first) + ".." + String(last) + "), byte " + String(first) + " got ");
   print_hex(got[first]);
   Serial.print(" want ");
   print_hex(want[first]);
@@ -64,14 +59,17 @@ static void loop_report(uint32_t i, const char* kind, const uint8_t* got, const 
   Serial.println();
 }
 
+// ERR <i> XFER: the OCTOSPI transfer failed: the HAL error, and where
+// (ospi::last_failure); then aborts the transfer.
 void report_xfer(uint32_t i)
 {
-  uint32_t sr_now = ospi::sr();
+  const uint32_t sr_now = ospi::sr();
+  const ospi::Failure& f = ospi::last_failure();
   Serial.print("ERR " + String(i) + " XFER: HAL error 0x" + String(ospi::hal_error(), HEX));
-  if (ospi::last_failure().step[0]) {
-    const uint32_t sr = ospi::last_failure().sr;
-    Serial.print(" in " + String(ospi::last_failure().step) + " after " + String(ospi::last_failure().ms) + " ms, "
-                 + String(ospi::last_failure().done) + "/" + String(ospi::last_failure().len) + " bytes, SR ");
+  if (f.step[0]) {
+    const uint32_t sr = f.sr;
+    Serial.print(" in " + String(f.step) + " after " + String(f.ms) + " ms, "
+                 + String(f.done) + "/" + String(f.len) + " bytes, SR ");
     print_hex32(sr);
     Serial.print(" (BUSY " + String((sr & OCTOSPI_SR_BUSY) ? 1 : 0)
                  + " FLEVEL " + String((sr & OCTOSPI_SR_FLEVEL) >> OCTOSPI_SR_FLEVEL_Pos)
@@ -88,40 +86,39 @@ void report_xfer(uint32_t i)
   ospi::abort();
 }
 
-// One loopback transfer (m0): loop write, loop read, compare; on a mismatch
-// a second read tells READ / WRITE / READ2 apart (see loop_run). Returns the
-// error kind, nullptr if the transfer was good.
-static const char* xfer_loop(uint32_t i, uint32_t n)
+// One loopback transfer (m0, m3): loop write, loop read, compare; on a
+// mismatch a second read tells READ / WRITE / READ2 apart (see loop_run).
+static Kind xfer_loop(uint32_t i, uint32_t n)
 {
-  if (loop_mode == MODE_LOOP_PRBS) {
+  if (run_cfg.mode == MODE_LOOP_PRBS) {
     au::prbs_fill(xfer_seed(i), txbuf, n); // the bytes m2 would send
   }
   else {
-    loop_data(i, txbuf, n);
+    loop_data(run_cfg.seed, i, txbuf, n);
   }
   if (!(au::loop_write(txbuf, n) && au::loop_read(rxbuf, n))) {
     report_xfer(i);
-    return "XFER";
+    return Kind::Xfer;
   }
   if (memcmp(rxbuf, txbuf, n) == 0) {
-    return nullptr;
+    return Kind::None;
   }
   bool ok2 = au::loop_read(rxbuf2, n);
   if (!ok2) {
     ospi::abort();
   }
-  const char* kind;
+  Kind kind;
   if (ok2 && memcmp(rxbuf2, txbuf, n) == 0) {
-    kind = "READ";
+    kind = Kind::Read;
   }
   else if (ok2 && memcmp(rxbuf2, rxbuf, n) == 0) {
-    kind = "WRITE";
+    kind = Kind::Write;
   }
   else {
-    kind = "READ2";
+    kind = Kind::Read2;
   }
   loop_report(i, kind, rxbuf, txbuf, n);
-  if (loop_dump) {
+  if (run_cfg.dump) {
     print_bytes("GOT: ", rxbuf, n);
     print_bytes("WANT: ", txbuf, n);
     print_bytes("AGAIN: ", rxbuf2, n);
@@ -141,7 +138,7 @@ static void report_seed(uint32_t sent, uint32_t got)
 // One PRBS read (m1, and calibrate with quiet): the Au sends the PRBS of
 // the transfer's seed, the Nucleo compares. On a mismatch (not quiet) a
 // status read tells whether the Au got the right seed.
-const char* xfer_prbs_read(uint32_t i, uint32_t n, bool quiet)
+Kind xfer_prbs_read(uint32_t i, uint32_t n, bool quiet)
 {
   uint32_t seed = xfer_seed(i);
   au::prbs_fill(seed, txbuf, n); // expected
@@ -153,57 +150,71 @@ const char* xfer_prbs_read(uint32_t i, uint32_t n, bool quiet)
     else {
       report_xfer(i);
     }
-    return "XFER";
+    return Kind::Xfer;
   }
   if (memcmp(rxbuf, txbuf, n) == 0) {
-    return nullptr;
+    return Kind::None;
   }
   if (quiet) {
-    return "READ";
+    return Kind::Read;
   }
   au::AuStatus st;
-  const char* kind = "READ";
   bool st_ok = au::read_status(st, true);
-  if (st_ok && st.seed != seed) {
-    kind = "SEED";
-  }
+  const Kind kind = st_ok && st.seed != seed ? Kind::Seed : Kind::Read;
   loop_report(i, kind, rxbuf, txbuf, n);
-  if (st_ok && st.seed != seed) {
+  if (kind == Kind::Seed) {
     report_seed(seed, st.seed);
   }
-  if (loop_dump) {
+  if (run_cfg.dump) {
     print_bytes("GOT: ", rxbuf, n);
     print_bytes("WANT: ", txbuf, n);
   }
   return kind;
 }
 
-// One PRBS write (m2): the Nucleo sends the PRBS of the transfer's seed,
-// the Au compares; then the Au's status says how it went.
-static const char* xfer_prbs_write(uint32_t i, uint32_t n)
+WriteCheck prbs_write_checked(uint32_t seed, uint32_t n, au::AuStatus& st)
 {
-  uint32_t seed = xfer_seed(i);
   au::prbs_fill(seed, txbuf, n); // the padding after n stays 0xFF
   if (!au::prbs_write(seed, txbuf, n)) {
-    report_xfer(i);
-    return "XFER";
+    return WriteCheck::Xfer;
   }
-  au::AuStatus st;
   if (au::read_status(st, false) && st.seed == seed && st.cnt == n && st.bad == 0) {
-    return nullptr;
+    return WriteCheck::Ok;
   }
   // something looks wrong: only believe a status that reads the same twice
   if (!au::read_status(st, true)) {
-    Serial.println("ERR " + String(i) + " STATUS: no two status reads agreed, write result unknown");
-    return "STATUS";
+    return WriteCheck::Unknown;
   }
   if (st.seed != seed) {
-    Serial.println("ERR " + String(i) + " SEED: the Au checked another seed (address phase or opcode wrong)");
-    report_seed(seed, st.seed);
-    return "SEED";
+    return WriteCheck::Seed;
   }
   if (st.cnt == n && st.bad == 0) {
-    return nullptr; // the first status read was wrong, the write was fine
+    return WriteCheck::Ok; // the first status read was wrong, the write was fine
+  }
+  return WriteCheck::Bad;
+}
+
+// One PRBS write (m2): the Nucleo sends the PRBS of the transfer's seed,
+// the Au compares; then the Au's status says how it went.
+static Kind xfer_prbs_write(uint32_t i, uint32_t n)
+{
+  const uint32_t seed = xfer_seed(i);
+  au::AuStatus st;
+  switch (prbs_write_checked(seed, n, st)) {
+  case WriteCheck::Ok:
+    return Kind::None;
+  case WriteCheck::Xfer:
+    report_xfer(i);
+    return Kind::Xfer;
+  case WriteCheck::Unknown:
+    Serial.println("ERR " + String(i) + " STATUS: no two status reads agreed, write result unknown");
+    return Kind::Status;
+  case WriteCheck::Seed:
+    Serial.println("ERR " + String(i) + " SEED: the Au checked another seed (address phase or opcode wrong)");
+    report_seed(seed, st.seed);
+    return Kind::Seed;
+  case WriteCheck::Bad:
+    break;
   }
   Serial.print("ERR " + String(i) + " WRITE: " + String(st.bad) + " bytes wrong of " + String(st.cnt) + " checked (sent " + String(n) + ")");
   if (st.first != 0xFFFF) {
@@ -213,23 +224,43 @@ static const char* xfer_prbs_write(uint32_t i, uint32_t n)
   Serial.print(", bits ");
   print_hex(st.bits);
   Serial.println();
-  if (loop_dump) {
+  if (run_cfg.dump) {
     // what the Au stored (a loop read: may have read errors of its own)
-    bool ok = au::loop_read(rxbuf2, n);
-    if (!ok) {
+    if (!au::loop_read(rxbuf2, n)) {
       ospi::abort();
     }
     print_bytes("GOT: ", rxbuf2, n);
     print_bytes("WANT: ", txbuf, n);
   }
-  return "WRITE";
+  return Kind::Write;
 }
 
-// error kinds per mode, in the order END prints them
-static const char* const kinds_loop[] = { "READ", "WRITE", "READ2", "XFER", nullptr };
-static const char* const kinds_prbs_read[] = { "READ", "SEED", "XFER", nullptr };
-static const char* const kinds_prbs_write[] = { "WRITE", "SEED", "STATUS", "XFER", nullptr };
-static const char* const* const mode_kinds[] = { kinds_loop, kinds_prbs_read, kinds_prbs_write, kinds_loop };
+// error kinds per mode, in the order END prints them (Kind::None ends a list)
+static const Kind kinds_loop[] = { Kind::Read, Kind::Write, Kind::Read2, Kind::Xfer, Kind::None };
+static const Kind kinds_prbs_read[] = { Kind::Read, Kind::Seed, Kind::Xfer, Kind::None };
+static const Kind kinds_prbs_write[] = { Kind::Write, Kind::Seed, Kind::Status, Kind::Xfer, Kind::None };
+static const Kind* const mode_kinds[] = { kinds_loop, kinds_prbs_read, kinds_prbs_write, kinds_loop };
+
+// TIME: and FIFO: lines (see loop_run)
+static void print_stats()
+{
+  const ospi::Stats& s = ospi::stats();
+  if (ospi::cfg.access != ospi::Access::Hal) {
+    auto ns = [](int64_t cyc) { return String((int32_t)(cyc * 1000000000LL / (int64_t)SystemCoreClock)); };
+    auto line = [&](const char* name, const ospi::PhaseTime& t) {
+      if (t.count == 0) {
+        return String(name) + " none";
+      }
+      return String(name) + " " + String(t.count) + " ideal " + ns(t.ideal) + " ns, excess min/avg/max "
+        + ns(t.min) + "/" + ns(t.sum / t.count) + "/" + ns(t.max) + " ns";
+    };
+    Serial.println("TIME: " + line("write", s.wr) + "; " + line("read", s.rd));
+  }
+  if (ospi::cfg.access == ospi::Access::Cpu || ospi::cfg.access == ospi::Access::Mdma) {
+    Serial.println("FIFO: write empty " + String(s.fifo_empty_xfers) + " (" + String(s.fifo_empty_events)
+                   + "), read full " + String(s.fifo_full_xfers) + " (" + String(s.fifo_full_events) + ")");
+  }
+}
 
 // Run `count` transfers of the mode set with m<n> (0 = until a character
 // arrives). Output:
@@ -254,13 +285,13 @@ static const char* const* const mode_kinds[] = { kinds_loop, kinds_prbs_read, ki
 //                              reads of the run (status reads too)
 //   TIME: write <n> ideal <ns> ns, excess min/avg/max <ns>/<ns>/<ns> ns; read ...
 //                              with u1/u2/u3, before END: data phase timing of
-//                              data phases of 32+ bytes (see PhaseTime)
+//                              data phases of 32+ bytes (see ospi::PhaseTime)
 //   END <done> <errors> <kind> <n> ... ms <ms>[ stopped]   (the mode's kinds, lower case)
 void loop_run(uint32_t count)
 {
-  const uint32_t n = loop_len;
-  const char* const* kinds = mode_kinds[loop_mode];
-  Serial.println("LOOP: " + (count ? String(count) : String("until stopped,")) + " transfers of " + String(n) + " bytes, seed " + String(loop_seed) + (loop_only ? ", only transfer " + String(loop_only) : String("")) + ", " + String(ospi::cfg.lines) + " line(s), mode " + mode_names[loop_mode]);
+  const uint32_t n = run_cfg.len;
+  const Kind* const kinds = mode_kinds[run_cfg.mode];
+  Serial.println("LOOP: " + (count ? String(count) : String("until stopped,")) + " transfers of " + String(n) + " bytes, seed " + String(run_cfg.seed) + (run_cfg.only ? ", only transfer " + String(run_cfg.only) : String("")) + ", " + String(ospi::cfg.lines) + " line(s), mode " + mode_names[run_cfg.mode]);
   au::warmup();
   ospi::reset_stats();
   digitalWrite(LED_RED, LOW);
@@ -272,16 +303,13 @@ void loop_run(uint32_t count)
   uint32_t t_prog = t0;
   memset(txbuf, 0xff, sizeof(txbuf)); // the write padding stays 0xFF
   for (uint32_t i = 0; count == 0 || i < count; i++) {
-    const uint32_t x = loop_only ? loop_only : i; // the transfer whose data to use
-    if (Serial.available()) {
-      while (Serial.available()) {
-        Serial.read();
-      }
+    const uint32_t x = run_cfg.only ? run_cfg.only : i; // the transfer whose data to use
+    if (stop_requested()) {
       stopped = true;
       break;
     }
-    const char* kind;
-    switch (loop_mode) {
+    Kind kind;
+    switch (run_cfg.mode) {
     case MODE_PRBS_READ:
       kind = xfer_prbs_read(x, n, false);
       break;
@@ -292,11 +320,11 @@ void loop_run(uint32_t count)
       kind = xfer_loop(x, n);
       break;
     }
-    if (kind) {
+    if (kind != Kind::None) {
       errors++;
       digitalWrite(LED_RED, HIGH);
-      for (int k = 0; kinds[k]; k++) {
-        if (strcmp(kinds[k], kind) == 0) {
+      for (int k = 0; kinds[k] != Kind::None; k++) {
+        if (kinds[k] == kind) {
           per_kind[k]++;
         }
       }
@@ -309,24 +337,10 @@ void loop_run(uint32_t count)
       Serial.println("PROG " + String(done) + " " + String(errors) + " " + String(now - t0));
     }
   }
-  if (ospi::cfg.access != ospi::Access::Hal) {
-    auto ns = [](int64_t cyc) { return String((int32_t)(cyc * 1000000000LL / (int64_t)SystemCoreClock)); };
-    auto line = [&](const char* name, const ospi::PhaseTime& t) {
-      if (t.count == 0) {
-        return String(name) + " none";
-      }
-      return String(name) + " " + String(t.count) + " ideal " + ns(t.ideal) + " ns, excess min/avg/max "
-        + ns(t.min) + "/" + ns(t.sum / t.count) + "/" + ns(t.max) + " ns";
-    };
-    Serial.println("TIME: " + line("write", ospi::stats().wr) + "; " + line("read", ospi::stats().rd));
-  }
-  if (ospi::cfg.access == ospi::Access::Cpu || ospi::cfg.access == ospi::Access::Mdma) {
-    Serial.println("FIFO: write empty " + String(ospi::stats().fifo_empty_xfers) + " (" + String(ospi::stats().fifo_empty_events)
-                   + "), read full " + String(ospi::stats().fifo_full_xfers) + " (" + String(ospi::stats().fifo_full_events) + ")");
-  }
+  print_stats();
   String end = "END " + String(done) + " " + String(errors);
-  for (int k = 0; kinds[k]; k++) {
-    String name = kinds[k];
+  for (int k = 0; kinds[k] != Kind::None; k++) {
+    String name = kind_names[(int)kinds[k]];
     name.toLowerCase();
     end += " " + name + " " + String(per_kind[k]);
   }

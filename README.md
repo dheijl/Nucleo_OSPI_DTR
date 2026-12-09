@@ -143,10 +143,10 @@ Source files (split from the one `main.cpp` on 2026-12-09):
 | ---- | -------- |
 | `lib/ospi_host/ospi_host.h/.cpp` | OCTOSPI1 host driver, a library since 2026-12-09 (namespace `ospi`, HAL + CMSIS only, no Arduino, no printing): `init_pins` (the pin table is in `main.cpp`), `set_clk` (with the delay block), `command`, `transmit` / `receive` (HAL, CPU 32-bit, MDMA), `cfg` (lines, delay block, access, MDMA settings), `last_failure`, `stats` (FIFO stall counters, `TIME:` timing) |
 | `lib/au_ospi/au_ospi.h/.cpp` | the Au's protocol, a library on top of `ospi_host` since 2026-12-09 (namespace `au`, no Arduino, no printing): `cfg` (dummy cycles, DQS, warmup length), normal / loop / PRBS reads and writes (opcodes and write padding inside), `request_warmup` / `warmup`, `prbs_init` / `prbs_fill`, `valid_seed` (even, not in the top 1 KB), `read_status`, `set_delay` / `set_skew` |
-| `test_data.h/.cpp` | loopback data, transfer seeds, harvested transfers, crafted patterns (`cp<n>`, `g...`) |
-| `loop_test.h/.cpp` | the `r<n>` runs (`m0`..`m3`), ERR / PROG / TIME / FIFO / END output |
+| `test_data.h/.cpp` | loopback data (`loop_data(seed, i, ...)`), transfer seeds (`xfer_seed_of`), harvested transfers (`h...`), crafted patterns (`cp<n>`) and their context settings (`ctx_cfg`, `g...`) |
+| `loop_test.h/.cpp` | the `r<n>` runs (`m0`..`m3`) and their settings (`run_cfg`: `n`, `z`, `o`, `v`, `m`), the buffers (`MAX_LEN` = 256 bytes plus the write padding), error kinds (`Kind`), `prbs_write_checked` (PRBS write plus status check, also used by `cw<n>`), ERR / PROG / TIME / FIFO / END output |
 | `calibrate.h/.cpp` | `c<n>`, `cp<n>`, `ch<n>` (reads), `cw<n>`, `cwh<n>` (writes), `i<n>`, `j<n>` |
-| `console.h` | `print_settings`, `print_hex`, the `set_clk` wrapper that prints its messages, the setting names (defined in `main.cpp`) |
+| `console.h` | `print_settings`, `print_hex`, `print_bytes`, `stop_requested`, the `set_clk` wrapper that prints its messages, the setting names (defined in `main.cpp`; its command parser is table-driven for the simple settings) |
 
 **CLK:** OCTOSPI1's kernel clock is PLL2R at 2 x CLK (HSE 8 MHz / M 4 = 2 MHz
 reference, VCO at 400 MHz or more), and the OCTOSPI prescaler divides it by 2.
