@@ -9,6 +9,7 @@
             "name": "PlatformIO",
             "includePath": [
                 "/home/danny/Documenten/GitHub/Nucleo_OSPI_DTR/src",
+                "/home/danny/Documenten/GitHub/Nucleo_OSPI_DTR/lib/au_ospi",
                 "/home/danny/Documenten/GitHub/Nucleo_OSPI_DTR/lib/ospi_host",
                 "/home/danny/.platformio/packages/framework-arduinoststm32/cores/arduino/avr",
                 "/home/danny/.platformio/packages/framework-arduinoststm32/cores/arduino/stm32",
@@ -34,7 +35,6 @@
                 "/home/danny/.platformio/packages/framework-cmsis/CMSIS/DSP/PrivateInclude",
                 "/home/danny/.platformio/packages/framework-arduinoststm32/cores/arduino",
                 "/home/danny/.platformio/packages/framework-arduinoststm32/variants/STM32H7xx/H723Z(E-G)T_H730ZBT_H733ZGT",
-                "/home/danny/Documenten/GitHub/Nucleo_OSPI_DTR/lib/au_ospi",
                 "/home/danny/.platformio/packages/framework-arduinoststm32/libraries/CMSIS_DSP/src",
                 "/home/danny/.platformio/packages/framework-arduinoststm32/libraries/EEPROM/src",
                 "/home/danny/.platformio/packages/framework-arduinoststm32/libraries/I3C/src",
@@ -56,6 +56,7 @@
                 "limitSymbolsToIncludedHeaders": true,
                 "path": [
                     "/home/danny/Documenten/GitHub/Nucleo_OSPI_DTR/src",
+                    "/home/danny/Documenten/GitHub/Nucleo_OSPI_DTR/lib/au_ospi",
                     "/home/danny/Documenten/GitHub/Nucleo_OSPI_DTR/lib/ospi_host",
                     "/home/danny/.platformio/packages/framework-arduinoststm32/cores/arduino/avr",
                     "/home/danny/.platformio/packages/framework-arduinoststm32/cores/arduino/stm32",
@@ -81,7 +82,6 @@
                     "/home/danny/.platformio/packages/framework-cmsis/CMSIS/DSP/PrivateInclude",
                     "/home/danny/.platformio/packages/framework-arduinoststm32/cores/arduino",
                     "/home/danny/.platformio/packages/framework-arduinoststm32/variants/STM32H7xx/H723Z(E-G)T_H730ZBT_H733ZGT",
-                    "/home/danny/Documenten/GitHub/Nucleo_OSPI_DTR/lib/au_ospi",
                     "/home/danny/.platformio/packages/framework-arduinoststm32/libraries/CMSIS_DSP/src",
                     "/home/danny/.platformio/packages/framework-arduinoststm32/libraries/EEPROM/src",
                     "/home/danny/.platformio/packages/framework-arduinoststm32/libraries/I3C/src",
