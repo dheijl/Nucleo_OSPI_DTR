@@ -52,7 +52,9 @@
 //            reads it back with a loop read and compares. Any character
 //            received stops the run. Prints only errors, a progress line
 //            per second and a summary (see loop_run for the format).
-//   n<n>     bytes per loopback transfer, even, 2..MAX_LEN (256, default)
+//   n<n>     bytes per transfer of r<n> and the calibrations, even,
+//            2..MAX_LEN (4096; default 256); loopback (m0, m3, ch<n>) at
+//            most au::LOOP_MAX (256, the Au's receive buffer)
 //   z<n>     seed for the loopback data (default 1); transfer i of a run
 //            gets the same data for the same seed and length
 //   o<n>     r<n> repeats transfer n (its data, and its seed in m1/m2)
@@ -341,7 +343,7 @@ static const Setting settings[] = {
   { 'x', [](uint32_t v) { return v == 16 || v == 32; }, [](uint32_t v) { ospi::cfg.mdma_rd_req = v; }, false,
     "MDMA read request must be 16 or 32 bytes" },
   { 'n', [](uint32_t v) { return v >= 2 && v <= MAX_LEN && v % 2 == 0; }, [](uint32_t v) { run_cfg.len = v; }, false,
-    "loop bytes must be even, 2..256" },
+    "transfer bytes must be even, 2..4096" },
   { 'z', nullptr, [](uint32_t v) { run_cfg.seed = v; }, false, nullptr },
   { 'o', nullptr, [](uint32_t v) { run_cfg.only = v; }, false, nullptr },
   { 'v', nullptr, [](uint32_t v) { run_cfg.dump = v != 0; }, false, nullptr },

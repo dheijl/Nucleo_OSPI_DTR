@@ -37,7 +37,7 @@ void loop_data(uint32_t seed, uint32_t i, uint8_t* p, uint32_t n)
 }
 
 // The seed of transfer i (the Au maps 0 like prbs_fill), made usable by
-// au::valid_seed: even, and not in the top 1 KB.
+// au::valid_seed: even, and not in the top 64 KB.
 uint32_t xfer_seed_of(uint32_t seed, uint32_t i)
 {
   return au::valid_seed(mix32(seed * 0x9E3779B9U + i));

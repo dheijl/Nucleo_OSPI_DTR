@@ -4,8 +4,9 @@
 #include "au_ospi.h"
 
 // bytes per transfer (n<n>): at most MAX_LEN; the buffers also hold the
-// write padding
-constexpr uint32_t MAX_LEN = 256;
+// write padding. The loop modes (m0, m3, ch<n>) are limited to
+// au::LOOP_MAX (the Au's receive buffer), PRBS reads/writes are not.
+constexpr uint32_t MAX_LEN = 4096;
 constexpr uint32_t BUF_LEN = MAX_LEN + au::MAX_PAD;
 extern uint8_t txbuf[BUF_LEN];
 extern uint8_t rxbuf[BUF_LEN];
@@ -16,7 +17,7 @@ extern const char* const mode_names[];
 
 // the run settings
 struct RunConfig {
-  uint32_t len = 256;        // n<n>: bytes per transfer, even, 2..MAX_LEN
+  uint32_t len = 256;        // n<n>: bytes per transfer, even, 2..MAX_LEN (loop modes ..au::LOOP_MAX)
   uint32_t seed = 1;         // z<n>: transfer i gets the same data for the same seed and length
   uint32_t only = 0;         // o<n>: repeat transfer n, 0 = off
   bool dump = false;         // v<n>: hex dumps after each error

@@ -38,8 +38,9 @@ static constexpr uint32_t MDMA_MIN_LEN = 32;
 // u2 moves the data through this buffer (cache maintenance on whole 32-byte
 // lines of a buffer of its own: the caller's buffer may share cache lines
 // with other variables, which an invalidate would destroy). Longer data
-// phases fall back to u1.
-static constexpr uint32_t MDMA_BUF_LEN = 4096;
+// phases fall back to u1. 4 KB of data plus room for a write's padding
+// (4096 + 2 bytes; a whole number of cache lines).
+static constexpr uint32_t MDMA_BUF_LEN = 4096 + 32;
 alignas(32) static uint8_t mdma_buf[MDMA_BUF_LEN];
 static MDMA_Channel_TypeDef* const MDMA_CH = MDMA_Channel0;
 // cfg.mdma_burst (b<n> in Nucleo_OSPI_DTR): MDMA accesses per 16-byte

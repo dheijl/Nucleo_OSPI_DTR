@@ -43,6 +43,7 @@ static bool longest_clean(int32_t lo, int32_t hi, F bad, int32_t& a, int32_t& b)
 //   CAL: clean y<a>..y<b> (<w> values) at k<k>, set y<c>[, note]
 //   CAL: no clean y at k<k>, y stays <y>  |  CAL: stopped, y stays <y>
 //   CAL: no harvested transfers (h<seed>:<i>), y stays <y>
+//   CAL: harvested transfers are replayed with loop reads, at most 256 bytes ...
 //   CAL END
 // followed by the CLK:/Bus:/Loop: settings lines.
 void calibrate(uint32_t per_y, CalSource src)
@@ -55,6 +56,12 @@ void calibrate(uint32_t per_y, CalSource src)
   const uint32_t old_y = ospi::cfg.delay;
   if (src == CAL_HARVEST && harv_count == 0) {
     Serial.println("CAL: no harvested transfers (h<seed>:<i>), y stays " + String(old_y));
+    Serial.println("CAL END");
+    return;
+  }
+  if (src == CAL_HARVEST && n > au::LOOP_MAX) {
+    Serial.println("CAL: harvested transfers are replayed with loop reads, at most " + String(au::LOOP_MAX)
+                   + " bytes (the Au's receive buffer), n is " + String(n) + ", y stays " + String(old_y));
     Serial.println("CAL END");
     return;
   }

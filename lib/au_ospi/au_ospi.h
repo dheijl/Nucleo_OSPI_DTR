@@ -30,6 +30,9 @@ namespace au {
 
 constexpr uint32_t MAX_PAD = 2;      // the most write_pad() returns
 constexpr uint32_t WARMUP_MAX = 196; // the most warmup bytes
+// the Au's receive buffer: loop reads return at most this many bytes of the
+// last (loop) write; PRBS reads and writes have no such limit
+constexpr uint32_t LOOP_MAX = 256;
 
 struct Config {
   // dummy cycles before read data: must equal DUMMY in the Au's
@@ -57,7 +60,7 @@ void request_warmup();
 void warmup(bool loop = true);
 
 // Normal read / write: the Au returns its transmit buffer (then 0xFF), and
-// stores a write in its receive buffer (at most 256 bytes) and echoes it on
+// stores a write in its receive buffer (at most LOOP_MAX bytes) and echoes it on
 // its serial port.
 bool read(uint8_t* data, uint32_t n);
 bool write(const uint8_t* data, uint32_t n);
@@ -74,9 +77,12 @@ bool loop_read(uint8_t* data, uint32_t n);
 bool prbs_init();
 void prbs_fill(uint32_t seed, uint8_t* p, uint32_t n);
 // A seed the bus and the Au can use: even (in octal DTR the OCTOSPI clears
-// address bit 0, RM0468 25.4.8, also with DQS on), and not in the top 1 KB
+// address bit 0, RM0468 25.4.8, also with DQS on), and not in the top 64 KB
 // (with DEVSIZE 32 an address + length past 0xFFFFFFFF is an invalid
 // access: TEF, and the data phase never ends). Top bit cleared there.
+// 64 KB = the longest PRBS write the Au can check (16-bit count); was 1 KB
+// up to 256-byte transfers (none of the harvested PRBS transfers lies in
+// between, so their data is unchanged).
 uint32_t valid_seed(uint32_t s);
 // PRBS read: the Au sends n bytes of the PRBS of seed. PRBS write: the Au
 // compares the n bytes with the PRBS of seed (result in read_status).

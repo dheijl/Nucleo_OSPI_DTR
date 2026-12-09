@@ -287,10 +287,25 @@ static void print_stats()
 //                              with u1/u2/u3, before END: data phase timing of
 //                              data phases of 32+ bytes (see ospi::PhaseTime)
 //   END <done> <errors> <kind> <n> ... ms <ms>[ stopped]   (the mode's kinds, lower case)
+// A loopback mode (m0, m3) with n<n> above au::LOOP_MAX doesn't run:
+//   LOOP: refused: ...  and  END 0 0 <kind> 0 ... ms 0 refused
 void loop_run(uint32_t count)
 {
   const uint32_t n = run_cfg.len;
   const Kind* const kinds = mode_kinds[run_cfg.mode];
+  const bool loop = run_cfg.mode == MODE_LOOP || run_cfg.mode == MODE_LOOP_PRBS;
+  if (loop && n > au::LOOP_MAX) {
+    Serial.println("LOOP: refused: mode " + String(mode_names[run_cfg.mode]) + " takes at most " + String(au::LOOP_MAX)
+                   + " bytes (the Au's receive buffer), n is " + String(n) + "; PRBS modes m1/m2 take up to " + String(MAX_LEN));
+    String end = "END 0 0";
+    for (int k = 0; kinds[k] != Kind::None; k++) {
+      String name = kind_names[(int)kinds[k]];
+      name.toLowerCase();
+      end += " " + name + " 0";
+    }
+    Serial.println(end + " ms 0 refused");
+    return;
+  }
   Serial.println("LOOP: " + (count ? String(count) : String("until stopped,")) + " transfers of " + String(n) + " bytes, seed " + String(run_cfg.seed) + (run_cfg.only ? ", only transfer " + String(run_cfg.only) : String("")) + ", " + String(ospi::cfg.lines) + " line(s), mode " + mode_names[run_cfg.mode]);
   au::warmup();
   ospi::reset_stats();

@@ -111,11 +111,11 @@ void prbs_fill(uint32_t seed, uint8_t* p, uint32_t n)
 }
 
 // Odd seeds reached the Au as seed - 1; seed 0xFFFFFFCA (seed 1 transfer
-// 1109269) timed out.
+// 1109269) timed out at 256 bytes.
 uint32_t valid_seed(uint32_t s)
 {
   s &= ~1U;
-  if (s > 0xFFFFFFFFU - 1024) {
+  if (s > 0xFFFFFFFFU - 65536) {
     s &= 0x7FFFFFFFU;
   }
   return s;
