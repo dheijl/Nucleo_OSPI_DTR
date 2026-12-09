@@ -142,7 +142,7 @@ Source files (split from the one `main.cpp` on 2026-12-09):
 | file | contents |
 | ---- | -------- |
 | `lib/ospi_host/ospi_host.h/.cpp` | OCTOSPI1 host driver, a library since 2026-12-09 (namespace `ospi`, HAL + CMSIS only, no Arduino, no printing): `init_pins` (the pin table is in `main.cpp`), `set_clk` (with the delay block), `command`, `transmit` / `receive` (HAL, CPU 32-bit, MDMA), `cfg` (lines, delay block, access, MDMA settings), `last_failure`, `stats` (FIFO stall counters, `TIME:` timing) |
-| `au_ospi.h/.cpp` | the Au's protocol: opcodes, write padding, loop write/read, warmup read, PRBS generator, status read, Au input delay taps |
+| `lib/au_ospi/au_ospi.h/.cpp` | the Au's protocol, a library on top of `ospi_host` since 2026-12-09 (namespace `au`, no Arduino, no printing): `cfg` (dummy cycles, DQS, warmup length), normal / loop / PRBS reads and writes (opcodes and write padding inside), `request_warmup` / `warmup`, `prbs_init` / `prbs_fill`, `valid_seed` (even, not in the top 1 KB), `read_status`, `set_delay` / `set_skew` |
 | `test_data.h/.cpp` | loopback data, transfer seeds, harvested transfers, crafted patterns (`cp<n>`, `g...`) |
 | `loop_test.h/.cpp` | the `r<n>` runs (`m0`..`m3`), ERR / PROG / TIME / FIFO / END output |
 | `calibrate.h/.cpp` | `c<n>`, `cp<n>`, `ch<n>` (reads), `cw<n>`, `cwh<n>` (writes), `i<n>`, `j<n>` |

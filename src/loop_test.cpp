@@ -94,19 +94,19 @@ void report_xfer(uint32_t i)
 static const char* xfer_loop(uint32_t i, uint32_t n)
 {
   if (loop_mode == MODE_LOOP_PRBS) {
-    prbs_fill(xfer_seed(i), txbuf, n); // the bytes m2 would send
+    au::prbs_fill(xfer_seed(i), txbuf, n); // the bytes m2 would send
   }
   else {
     loop_data(i, txbuf, n);
   }
-  if (!(loop_write(txbuf, n) && loop_read(rxbuf, n))) {
+  if (!(au::loop_write(txbuf, n) && au::loop_read(rxbuf, n))) {
     report_xfer(i);
     return "XFER";
   }
   if (memcmp(rxbuf, txbuf, n) == 0) {
     return nullptr;
   }
-  bool ok2 = loop_read(rxbuf2, n);
+  bool ok2 = au::loop_read(rxbuf2, n);
   if (!ok2) {
     ospi::abort();
   }
@@ -144,10 +144,9 @@ static void report_seed(uint32_t sent, uint32_t got)
 const char* xfer_prbs_read(uint32_t i, uint32_t n, bool quiet)
 {
   uint32_t seed = xfer_seed(i);
-  prbs_fill(seed, txbuf, n); // expected
+  au::prbs_fill(seed, txbuf, n); // expected
   memset(rxbuf, 0, n);
-  if (!(ospi::command(prbs_read_op(), dummy, n, use_dqs, true, seed)
-        && ospi::receive(rxbuf))) {
+  if (!au::prbs_read(seed, rxbuf, n)) {
     if (quiet) {
       ospi::abort();
     }
@@ -162,9 +161,9 @@ const char* xfer_prbs_read(uint32_t i, uint32_t n, bool quiet)
   if (quiet) {
     return "READ";
   }
-  AuStatus st;
+  au::AuStatus st;
   const char* kind = "READ";
-  bool st_ok = read_status(st, true);
+  bool st_ok = au::read_status(st, true);
   if (st_ok && st.seed != seed) {
     kind = "SEED";
   }
@@ -184,18 +183,17 @@ const char* xfer_prbs_read(uint32_t i, uint32_t n, bool quiet)
 static const char* xfer_prbs_write(uint32_t i, uint32_t n)
 {
   uint32_t seed = xfer_seed(i);
-  prbs_fill(seed, txbuf, n); // the padding after n stays 0xFF
-  if (!(ospi::command(prbs_write_op(), 0, n + write_pad(), false, true, seed)
-        && ospi::transmit(txbuf))) {
+  au::prbs_fill(seed, txbuf, n); // the padding after n stays 0xFF
+  if (!au::prbs_write(seed, txbuf, n)) {
     report_xfer(i);
     return "XFER";
   }
-  AuStatus st;
-  if (read_status(st, false) && st.seed == seed && st.cnt == n && st.bad == 0) {
+  au::AuStatus st;
+  if (au::read_status(st, false) && st.seed == seed && st.cnt == n && st.bad == 0) {
     return nullptr;
   }
   // something looks wrong: only believe a status that reads the same twice
-  if (!read_status(st, true)) {
+  if (!au::read_status(st, true)) {
     Serial.println("ERR " + String(i) + " STATUS: no two status reads agreed, write result unknown");
     return "STATUS";
   }
@@ -217,7 +215,7 @@ static const char* xfer_prbs_write(uint32_t i, uint32_t n)
   Serial.println();
   if (loop_dump) {
     // what the Au stored (a loop read: may have read errors of its own)
-    bool ok = loop_read(rxbuf2, n);
+    bool ok = au::loop_read(rxbuf2, n);
     if (!ok) {
       ospi::abort();
     }
@@ -263,7 +261,7 @@ void loop_run(uint32_t count)
   const uint32_t n = loop_len;
   const char* const* kinds = mode_kinds[loop_mode];
   Serial.println("LOOP: " + (count ? String(count) : String("until stopped,")) + " transfers of " + String(n) + " bytes, seed " + String(loop_seed) + (loop_only ? ", only transfer " + String(loop_only) : String("")) + ", " + String(ospi::cfg.lines) + " line(s), mode " + mode_names[loop_mode]);
-  warmup();
+  au::warmup();
   ospi::reset_stats();
   digitalWrite(LED_RED, LOW);
   uint32_t errors = 0;

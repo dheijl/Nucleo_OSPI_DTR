@@ -49,22 +49,11 @@ void loop_data(uint32_t i, uint8_t* p, uint32_t n)
   loop_data_seed(loop_seed, i, p, n);
 }
 
-// The seed of transfer i (the Au maps 0 like prbs_fill). Always even: in
-// octal DTR the OCTOSPI clears address bit 0 (RM0468 25.4.8: "the given
-// starting address ... must be even"; on hardware also with DQS on), so an
-// odd seed reached the Au as seed - 1.
-// The seed goes out as the address, and with DEVSIZE 32 an indirect
-// transfer whose address + length passes 0xFFFFFFFF is an invalid access:
-// the OCTOSPI sets TEF and never ends the data phase, so the transfer timed
-// out (seed 1 transfer 1109269, seed 0xFFFFFFCA). Seeds in the top 1 KB
-// get their top bit cleared; all others are unchanged.
+// The seed of transfer i (the Au maps 0 like prbs_fill), made usable by
+// au::valid_seed: even, and not in the top 1 KB.
 uint32_t xfer_seed_of(uint32_t seed, uint32_t i)
 {
-  uint32_t s = mix32(seed * 0x9E3779B9U + i) & ~1U;
-  if (s > 0xFFFFFFFFU - 1024) {
-    s &= 0x7FFFFFFFU;
-  }
-  return s;
+  return au::valid_seed(mix32(seed * 0x9E3779B9U + i));
 }
 
 uint32_t xfer_seed(uint32_t i)
@@ -77,7 +66,7 @@ void harvest_fill(uint32_t k, uint8_t* p, uint32_t n)
 {
   const Harvested& h = harv[k];
   if (h.prbs) {
-    prbs_fill(xfer_seed_of(h.seed, h.i), p, n);
+    au::prbs_fill(xfer_seed_of(h.seed, h.i), p, n);
   }
   else {
     loop_data_seed(h.seed, h.i, p, n);

@@ -28,7 +28,7 @@
 //   k<n>     delay block tap (phase), 1..12, default 1: the delay is about
 //            k x (unit delay), see dlyb_init
 //   w<n>     warmup read before the first exchange after a setup: n bytes,
-//            even, 0..196 (default 196; w0 = off), see need_warmup
+//            even, 0..196 (default 196; w0 = off), see au::request_warmup
 //   e<n>     what to write: e0 = the fox text (default), e1 = echo the bytes
 //            just read, so random test data also exercises the write path
 //   u<n>     how the data phase uses the OCTOSPI FIFO: u0 = HAL_OSPI_Transmit
@@ -219,7 +219,7 @@ void setup()
   DWT->LAR = 0xC5ACCE55; // Cortex-M7: unlock the DWT registers
   DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
   ospi::reset_stats();
-  if (!prbs_selftest()) {
+  if (!au::prbs_init()) {
     Serial.println("PRBS table self-test failed");
     digitalWrite(LED_RED, HIGH);
   }
@@ -244,26 +244,18 @@ void loop()
 static void transaction()
 {
   size_t count = strlen(tqbf); // 196: even, as octal DTR without DQS needs
-  if (need_warmup && warmup_bytes) {
-    // throwaway read (see need_warmup); the Au just returns its buffer
-    if (!(ospi::command(read_op(), dummy, warmup_bytes, use_dqs)
-          && ospi::receive(rxbuf))) {
-      ospi::abort();
-    }
-  }
-  need_warmup = false;
+  // throwaway read after a setup (see au::request_warmup), with the normal
+  // read opcode: the Au just returns its buffer
+  au::warmup(false);
   memset(txbuf, 0xff, sizeof(txbuf)); // also the write padding
   memcpy(txbuf, tqbf, count);
   memset(rxbuf, 0, sizeof(rxbuf));
   auto st = micros();
-  bool ok = ospi::command(read_op(), dummy, count, use_dqs)
-    && ospi::receive(rxbuf);
+  bool ok = au::read(rxbuf, count);
   if (ok && echo_mode) {
     memcpy(txbuf, rxbuf, count); // the padding after it stays 0xFF
   }
-  ok = ok
-    && ospi::command(write_op(), 0, count + write_pad(), false)
-    && ospi::transmit(txbuf);
+  ok = ok && au::write(txbuf, count);
   auto et = micros();
   digitalToggle(LED_GREEN);
   if (!ok) {
@@ -324,7 +316,7 @@ void print_settings()
   if (ospi::cfg.delay) {
     dly = "y" + String(ospi::cfg.delay) + " k" + String(ospi::cfg.delay_tap) + " (tap " + String(ospi::cfg.delay_tap) + ", unit " + String(ospi::cfg.delay - 1) + ", not calibrated)";
   }
-  Serial.println("Bus: " + String(ospi::cfg.lines) + " line(s) DTR, " + String(dummy) + " dummy cycles, DQS " + (use_dqs ? "on" : "off") + ", delay block " + dly + ", warmup " + String(warmup_bytes) + " bytes, write " + (echo_mode ? "echo" : "fox") + ", fill " + fill_names[(uint32_t)ospi::cfg.access]
+  Serial.println("Bus: " + String(ospi::cfg.lines) + " line(s) DTR, " + String(au::cfg.dummy) + " dummy cycles, DQS " + (au::cfg.dqs ? "on" : "off") + ", delay block " + dly + ", warmup " + String(au::cfg.warmup_bytes) + " bytes, write " + (echo_mode ? "echo" : "fox") + ", fill " + fill_names[(uint32_t)ospi::cfg.access]
                  + (ospi::cfg.access >= ospi::Access::Mdma ? String(" (") + burst_names[ospi::cfg.mdma_burst] + ", read request " + String(ospi::cfg.mdma_rd_req) + " bytes, write tail " + tail_names[ospi::cfg.mdma_tail] + ")" : String("")));
   Serial.println("Loop: " + String(loop_len) + " bytes, seed " + String(loop_seed) + ", only " + String(loop_only) + ", dump " + (loop_dump ? "on" : "off") + ", mode " + mode_names[loop_mode]);
 }
@@ -361,7 +353,7 @@ static bool poll_commands()
       break;
     case 'd':
       if (v <= 31) {
-        dummy = v;
+        au::cfg.dummy = v;
         print_settings();
       }
       else {
@@ -369,7 +361,7 @@ static bool poll_commands()
       }
       break;
     case 'q':
-      use_dqs = v != 0;
+      au::cfg.dqs = v != 0;
       print_settings();
       break;
     case 'k':
@@ -392,7 +384,7 @@ static bool poll_commands()
       break;
     case 'w':
       if (v <= 196 && v % 2 == 0) {
-        warmup_bytes = v;
+        au::cfg.warmup_bytes = v;
         print_settings();
       }
       else {
@@ -509,7 +501,7 @@ static bool poll_commands()
       break;
     }
     if (line[0] != 0 && strchr("fldqkyw", line[0])) {
-      need_warmup = true;
+      au::request_warmup();
     }
     if (line[0] == 'r' || line[0] == 'c') {
       len = 0;
