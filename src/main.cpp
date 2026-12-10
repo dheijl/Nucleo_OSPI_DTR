@@ -17,7 +17,9 @@
 //            in the Au's alchitry_top.sv (8, allowed 2..15; changing it
 //            there needs a rebuild and reflash), or every READ is shifted.
 //   q<n>     DQS: q0 = off, sample reads on the OCTOSPI's own clock;
-//            q1 = on, sample reads on the Au's DQS (PB2)
+//            q1 = on, sample reads on the Au's DQS (PB2). Only with l8:
+//            ES0491 2.8.8, DQS reads on 1, 2 or 4 lines can be corrupted
+//            (l1 q1 always is; l4 q1 happened to work)
 //   y<n>     delay block on the sampling clock (or on DQS with q1):
 //            y0 = bypassed, y1..y128 = unit delay n-1, not calibrated
 //   k<n>     delay block tap (phase), 1..12, default 1: the delay is about
@@ -308,6 +310,11 @@ void print_settings()
   }
   Serial.println("Bus: " + String(ospi::cfg.lines) + " line(s) DTR, " + String(au::cfg.dummy) + " dummy cycles, DQS " + (au::cfg.dqs ? "on" : "off") + ", delay block " + dly + ", warmup " + String(au::cfg.warmup_bytes) + " bytes, write " + (echo_mode ? "echo" : "fox") + ", fill " + fill_names[(uint32_t)ospi::cfg.access]
                  + (ospi::cfg.access >= ospi::Access::Mdma ? String(" (") + burst_names[ospi::cfg.mdma_burst] + ", read request " + String(ospi::cfg.mdma_rd_req) + " bytes, write tail " + tail_names[ospi::cfg.mdma_tail] + ")" : String("")));
+  if (au::cfg.dqs && ospi::cfg.lines != 8) {
+    // the Au and the wiring are fine: 1 line with DQS read back only the
+    // bits of 2 CLK cycles per byte, in the wrong places (2026-12-10)
+    Serial.println("Warning: DQS with " + String(ospi::cfg.lines) + " line(s): not supported by the STM32H72x (ES0491 2.8.8: only octal reads work with DQS), reads may be corrupted");
+  }
   Serial.println("CPU: " + String(SystemCoreClock / 1000000) + " MHz, I-cache " + ((SCB->CCR & SCB_CCR_IC_Msk) ? "on" : "off")
                  + ", D-cache " + ((SCB->CCR & SCB_CCR_DC_Msk) ? "on" : "off"));
   Serial.println("Loop: " + String(run_cfg.len) + " bytes, seed " + String(run_cfg.seed) + ", only " + String(run_cfg.only) + ", dump " + (run_cfg.dump ? "on" : "off") + ", mode " + mode_names[run_cfg.mode]);

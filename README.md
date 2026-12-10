@@ -330,6 +330,45 @@ Calibration of the delay block isn't used (see Nucleo_OSPI: it saturated on
 the 200 MHz kernel clock). A failed transfer calls `HAL_OSPI_Abort`, so the
 next one can run.
 
+### DQS errata (ES0491, 2026-12-10)
+
+The STM32H72x/73x errata sheet (ES0491) has three OCTOSPI entries that
+matter here:
+
+- **2.8.8, "Single-, dual- and quad-SPI modes not functional with DQS input
+  enabled"** (no fix in rev A or Z, no workaround): DQS reads only work on 8
+  lines. Seen on hardware: `l1 q1` failed every transfer, also at 10 MHz and
+  64 bytes, while `l1 q0` on the same wiring was clean. The PRBS read dumps
+  show what the OCTOSPI does: byte k gets the bits of CLK cycle 4k+3 in bits
+  7..6 and of cycle 4k+4 in bits 1..0, and bits 5..2 are always 0. The bits
+  it keeps are correct, so the Au and the wiring are fine. `l4 q1` happened to
+  work (600 bytes 10,000 clean), but ST doesn't support it. The firmware
+  prints a warning with the settings when `q1` is on with `l1` or `l4`.
+- **2.8.9, "Additional bytes read in indirect mode with DQS input enabled
+  when data length is too short"**: with DQS, a read whose data phase has
+  fewer cycles than instruction + address + alternate + dummy together may
+  receive extra bytes. Here that is 8 + 8 = 16 cycles (32 bytes on `l8`)
+  without an address and 8 + 32 + 8 = 48 cycles (96 bytes) for PRBS reads.
+  The 30-byte status read and short warmup reads fall under it. Those extra
+  bytes would stay in the FIFO and come out first in the next read, which may
+  be why the 2-byte warmup read failed line 0 (2026-12-05). `ospi::receive`
+  now checks after every read whether anything is left (FLEVEL > 0, or BUSY
+  still set) and if so flushes it with an abort (the errata's second
+  workaround). `r<n>` prints `LEFTOVER: <n> reads left <b> bytes in the FIFO,
+  flushed` before END when that happened. First check (2026-12-10, 80 MHz
+  `l8 q1`, `w2`): 10,000 PRBS reads and 10,000 loop transfers of 16 bytes
+  (8 data cycles against 48 and 16 before them), 0 bad and no `LEFTOVER:`
+  line, so the erratum didn't show here; the check stays as cheap
+  insurance (`quicktest_u3.sh` 0 bad, transfers/s unchanged at ~87-92k).
+  The old line 0 failure (10 MHz `q1`, `w2` and `w0`) no longer happens
+  either: 1,000 loop transfers each, 0 bad, no `LEFTOVER:`. Its cause stays
+  unproven; since then the Au got the preamble fix (2026-12-07) and the
+  firmware the 32-bit / MDMA data phases.
+- **2.8.4, "Odd address alignment and odd byte number not supported at
+  specific conditions"** may be the cause of two quirks found earlier: odd
+  seeds (address) reached the Au as seed - 1, and the status read had to be
+  of even length.
+
 ## Bring-up order
 
 1. 10 MHz, 1 line, `q0`: `serial_test.py -i f10,l1`, then `l4` and `l8`.

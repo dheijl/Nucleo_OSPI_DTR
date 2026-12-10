@@ -325,6 +325,10 @@ static void print_stats()
     };
     Serial.println("TIME: " + line("write", s.wr) + "; " + line("read", s.rd));
   }
+  if (s.leftover_reads) {
+    Serial.println("LEFTOVER: " + String(s.leftover_reads) + " reads left " + String(s.leftover_bytes)
+                   + " bytes in the FIFO, flushed (ES0491 2.8.9)");
+  }
   if (ospi::cfg.access == ospi::Access::Cpu || ospi::cfg.access == ospi::Access::Mdma) {
     Serial.println("FIFO: write empty " + String(s.fifo_empty_xfers) + " (" + String(s.fifo_empty_events)
                    + "), read full " + String(s.fifo_full_xfers) + " (" + String(s.fifo_full_events) + ")");
@@ -352,6 +356,8 @@ static void print_stats()
 //                              FIFO was seen empty/full = CLK stalls (see
 //                              ospi::Stats); counts all writes and
 //                              reads of the run (status reads too)
+//   LEFTOVER: <n> reads left <b> bytes in the FIFO, flushed (ES0491 2.8.9)
+//                              before END, only if it happened (see ospi::receive)
 //   TIME: write <n> ideal <ns> ns, excess min/avg/max <ns>/<ns>/<ns> ns; read ...
 //                              with u1/u2/u3, before END: data phase timing of
 //                              data phases of 32+ bytes (see ospi::PhaseTime)

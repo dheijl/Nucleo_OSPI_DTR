@@ -82,6 +82,8 @@ uint32_t prescaler(); // the OCTOSPI prescaler (CLK = kernel / prescaler)
 bool command(uint8_t op, uint32_t ndummy, uint32_t nbytes, bool dqs,
              bool has_addr = false, uint32_t addr = 0);
 // The data phase of the command just sent: nbytes bytes.
+// receive also flushes bytes the OCTOSPI received beyond nbytes (ES0491
+// 2.8.9, with DQS), so they can't end up in the next read.
 bool transmit(const uint8_t* data);
 bool receive(uint8_t* data);
 
@@ -129,10 +131,14 @@ struct PhaseTime {
 // FIFO stall indicators (Access::Cpu and Mdma; see ospi_host.cpp): data
 // phases (xfers) in which the FIFO was seen empty on a write / full on a
 // read, and the number of times (events).
+// leftover_reads / leftover_bytes: reads after which the OCTOSPI still had
+// bytes in the FIFO (or stayed busy) and was flushed with an abort (ES0491
+// 2.8.9, see receive), and the bytes found (FLEVEL).
 struct Stats {
   uint32_t fifo_empty_events, fifo_empty_xfers;
   uint32_t fifo_full_events, fifo_full_xfers;
   PhaseTime wr, rd;
+  uint32_t leftover_reads, leftover_bytes;
 };
 const Stats& stats();
 void reset_stats();

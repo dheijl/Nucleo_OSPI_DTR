@@ -141,6 +141,7 @@ void reset_stats()
   stat.fifo_empty_events = stat.fifo_empty_xfers = 0;
   stat.fifo_full_events = stat.fifo_full_xfers = 0;
   stat.wr = stat.rd = { 0, 0, INT32_MAX, INT32_MIN, 0, 0, 0 };
+  stat.leftover_reads = stat.leftover_bytes = 0;
 }
 
 const Stats& stats() { return stat; }
@@ -281,21 +282,61 @@ static bool ospi_transmit_cpu(const uint8_t* data)
 // MDMA_MIN_LEN..MDMA_BUF_LEN bytes; others use the u1 code.
 static bool ospi_receive_cpu(uint8_t* data);
 static bool ospi_receive_mdma(uint8_t* data, uint32_t n);
+static void flush_leftover();
 bool receive(uint8_t* data)
 {
+  bool ok;
   if (cfg.access == Access::Hal) {
     uint32_t t0 = HAL_GetTick();
-    if (HAL_OSPI_Receive(&hospi, data, TIMEOUT_MS) != HAL_OK) {
+    ok = HAL_OSPI_Receive(&hospi, data, TIMEOUT_MS) == HAL_OK;
+    if (!ok) {
       note_fail("read (HAL_OSPI_Receive)", 0, hospi.Instance->DLR + 1, t0);
-      return false;
     }
-    return true;
   }
-  uint32_t n = hospi.Instance->DLR + 1;
-  if (cfg.access >= Access::Mdma && n >= MDMA_MIN_LEN && n <= MDMA_BUF_LEN) {
-    return ospi_receive_mdma(data, n);
+  else {
+    uint32_t n = hospi.Instance->DLR + 1;
+    if (cfg.access >= Access::Mdma && n >= MDMA_MIN_LEN && n <= MDMA_BUF_LEN) {
+      ok = ospi_receive_mdma(data, n);
+    }
+    else {
+      ok = ospi_receive_cpu(data);
+    }
   }
-  return ospi_receive_cpu(data);
+  if (ok) {
+    flush_leftover();
+  }
+  return ok;
+}
+
+// ES0491 (STM32H72x/73x errata) 2.8.9: with DQS, a read whose data phase
+// has fewer cycles than instruction + address + alternate + dummy together
+// (here: 8 + 0/32 + dummy) may receive extra bytes. In indirect mode BUSY
+// stays set while the FIFO isn't empty (RM0468 25.4.17), so such bytes
+// would be the first ones the next read returns. Workaround (the errata's
+// second one): abort after the data, which flushes the FIFO. Done only when
+// something is left (FLEVEL > 0, or BUSY still set a moment after the
+// data was read), and counted (stats leftover_*), so a run shows whether it
+// happens at all. Cost otherwise: a few SR reads.
+static void flush_leftover()
+{
+  OCTOSPI_TypeDef* o = hospi.Instance;
+  uint32_t sr = o->SR;
+  // BUSY may trail the last DR read by a few kernel clock cycles: give it
+  // ~100 CPU cycles before calling it a leftover
+  for (int k = 0; k < 10 && (sr & OCTOSPI_SR_BUSY) && !(sr & OCTOSPI_SR_FLEVEL); k++) {
+    sr = o->SR;
+  }
+  if (!(sr & (OCTOSPI_SR_BUSY | OCTOSPI_SR_FLEVEL))) {
+    return;
+  }
+  stat.leftover_reads++;
+  stat.leftover_bytes += (sr & OCTOSPI_SR_FLEVEL) >> OCTOSPI_SR_FLEVEL_Pos;
+  __DSB(); // RM0468 25.4.17: the current transactions finished before ABORT
+  SET_BIT(o->CR, OCTOSPI_CR_ABORT);
+  uint32_t t0 = HAL_GetTick();
+  while ((o->SR & OCTOSPI_SR_BUSY) && HAL_GetTick() - t0 < 2) {
+  }
+  o->FCR = OCTOSPI_FCR_CTCF;
 }
 
 static bool ospi_receive_cpu(uint8_t* data)
