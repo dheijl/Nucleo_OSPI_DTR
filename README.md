@@ -3,7 +3,7 @@
 NUCLEO-H723ZG (STM32H723ZG) as an **OCTOSPI controller in DTR mode** (data
 on both CLK edges) for the Alchitry Au, with optional DQS. This is the DTR
 follow-up to [Nucleo_OSPI](../Nucleo_OSPI), which runs octal SDR reliably at
-110 MHz (110 MB/s). The FPGA side is `nucleo_ospi_dtr` in AlchitryAuTests
+100 MHz (100 MB/s; 110 MHz only with friendly data). The FPGA side is `nucleo_ospi_dtr` in AlchitryAuTests
 (wiring, design and timing in its README).
 
 The pins are the same as Nucleo_OSPI's, plus DQS on PB2. The pin sections
@@ -19,6 +19,53 @@ like this does at 100+ MHz.
 PlatformIO, `env:nucleo_h723zg`, STM32duino Arduino with direct `HAL_OSPI_*`
 calls, `upload_protocol = stlink`. `Serial` is USART3, the ST-LINK virtual COM
 port, at 115200 baud.
+
+## Where it ended up (2026-12-10)
+
+The rest of this README is in the order things were tried. The outcome,
+firmware side (the link and calibration results are in the Au README,
+"Where it ended up" and "Recommended settings per CLK rate"):
+
+- **Use MDMA for the data phase: `u3,b2,x32,a2`.** Only MDMA keeps CLK
+  running continuously, in both directions up to 90 MHz and over 4 KB
+  transfers (~174 MB/s on the bus at 90 MHz). The HAL (`u0`, a byte per
+  access) and 32-bit CPU access (`u1`) both let the FIFO run empty on
+  writes or full on reads, and the OCTOSPI then stops CLK between data
+  cycles ("FIFO access and clock stalls", "u2: MDMA"). What made MDMA
+  fast enough:
+  - `b2`: 4-beat bursts, also on the fixed `DR` address;
+  - `x32`: 32-byte read requests at the 16-byte FIFO threshold (the
+    per-request overhead stalled reads above 75 MHz with 16);
+  - `a2`: on writes whose length isn't a multiple of 4 (the padding),
+    the CPU writes the first n % 4 + 16 bytes, the MDMA the rest in 32-bit
+    bursts;
+  - `u3`: the CPU doesn't poll the OCTOSPI during the data phase (`u2`'s
+    polling cost ~2 % stalls at 90 MHz).
+- **Watch out for the stall counters and the timing:** the FIFO
+  empty/full counters missed most stalls; only the DWT timing (`TIME:`,
+  excess over the ideal bus time, and length tests: does the excess grow
+  with the length?) shows a continuous clock.
+- **The CPU work per transfer** is mostly the test itself (PRBS fill and
+  compare, ~75 us per 4 KB at 80 MHz with `-O2` and table-driven PRBS),
+  not the driver ("4096-byte transfers", "Making the CPU work faster").
+  Zero-copy MDMA on the caller's buffer was tried and dropped
+  (2026-12-10): reads gained nothing (cache misses moved to the
+  compare), and the 16-bit packed source that writes need with the 2-byte
+  padding stalled CLK.
+- **STM32H72x errata** ("DQS errata"): DQS only on 8 lines (2.8.8: `l1 q1`
+  reads are corrupted, the firmware warns); possible extra bytes after
+  short DQS reads (2.8.9: `ospi::receive` flushes them and counts them in
+  `LEFTOVER:`, never seen so far); odd addresses and byte counts (2.8.4:
+  the firmware uses even seeds and lengths).
+- **Code layout** ("Firmware"): `lib/ospi_host` is the OCTOSPI driver
+  (HAL and CMSIS only, no Arduino, no printing: clock, delay block,
+  command and data phases, MDMA, stats), `lib/au_ospi` the Au's protocol
+  (opcodes, padding, loop/PRBS/status, input delays), `src/` the test
+  driver (serial commands, loop tests, calibrations). `loop_test.py` and
+  `autocal.py` in the Au project drive it.
+
+Left open: using `lib/ospi_host` in the SDR firmware (Nucleo_OSPI);
+memory-mapped reads.
 
 ## Pin choice
 
