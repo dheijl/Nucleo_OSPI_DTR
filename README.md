@@ -1207,6 +1207,21 @@ passes, without margin (`j17` 1.7e-5, IO0). Writes barely changed, as `u1`
 writes stalled much less. Details: AlchitryAuTests
 `nucleo_ospi_dtr/README.md`, "Third run: MDMA (`u2`), continuous clock".
 
+**Update 2026-12-10:** with GND wires twisted with IO0 and IO7 as well,
+**90 MHz has margin**: `-i f90,l8,q1,k1,y59,u3,b2,x32,a2,j9,i1:1,i0:a,i12:4,i6:10,i3:20,i15:40,i4:80`,
+19 clean `y` values (`y50..y68`), IO0 write window 18 taps (was 3),
+20,000,000 loop transfers and 5,000,000 writes clean, `y` ±2 and `j` ±2
+clean. 75 and 80 MHz recalibrated on that wiring gained as much:
+
+| CLK    | `-i` | reads: clean `y` (harvested) | narrowest write window |
+| ------ | ---- | ---------------------------- | ---------------------- |
+| 75 MHz | `f75,l8,q1,k1,y65,u3,b2,x32,a2,j12,i1:9,i0:2,i12:4,i7:10,i3:20,i14:40,i4:80` | `y29..y102` (74) | 28 taps (IO5) |
+| 80 MHz | **`f80,l8,q1,k1,y59,u3,b2,x32,a2,j11,i1:9,i0:2,i12:4,i7:10,i3:20,i15:40,i4:80`** | `y33..y86` (54) | 21 taps (IO5) |
+| 90 MHz | `f90,l8,q1,k1,y59,u3,b2,x32,a2,j9,i1:1,i0:a,i12:4,i6:10,i3:20,i15:40,i4:80` | `y50..y68` (19) | 12 taps (IO5) |
+
+100 MHz has no clean `y` on this wiring. Details: AlchitryAuTests
+`nucleo_ospi_dtr/README.md`, "Fourth run: IO0 and IO7 twisted with GND".
+
 **1. Use DQS for reads.** Without DQS the H7 samples on its own clock, after
 the round trip CLK out -> device clock-to-out (3-8 ns on the Au) -> wires
 back, while a DTR transfer at 100 MHz lasts 5 ns. The delay block has to
@@ -1291,4 +1306,6 @@ the write calibration done and GND wires twisted with IO1 and IO4 as well:
 up: the ground return limits this setup. Those 2026-12-08 results were
 with `u1`, which still stalled CLK; recalibrated with MDMA (`u2`, a truly
 continuous CLK, 2026-12-09) the conclusion holds: 80 MHz with margin
-(`y62`), 90 MHz passing with 3 `y` values and 3 IO0 write taps.
+(`y62`), 90 MHz passing with 3 `y` values and 3 IO0 write taps. With
+IO0 and IO7 twisted with GND too (2026-12-10), 90 MHz has margin as well
+(19 `y` values, IO0 18 taps): one more GND twist, one more step up.
