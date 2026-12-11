@@ -74,8 +74,13 @@ firmware side (the link and calibration results are in the Au README,
   140 MHz `j31` broke the Au's instruction sampling. Results: the Au
   README, "SDR on hardware".
 
-Left open: memory-mapped reads. (Using `lib/ospi_host` in the SDR
-firmware Nucleo_OSPI is no longer needed: SDR is part of this firmware.)
+Not pursued: memory-mapped mode. It suits devices that act as memory
+(code in flash, a RAM or framebuffer), not a link test: the bus speed is
+the same, MDMA in indirect mode already keeps CLK running, accesses would
+come as short bursts each with its own command, and the Au would need a
+real address phase plus the OCTOSPI's read-ahead and NCS timeout. (Using
+`lib/ospi_host` in the SDR firmware Nucleo_OSPI is no longer needed
+either: SDR is part of this firmware.)
 
 ## Pin choice
 
