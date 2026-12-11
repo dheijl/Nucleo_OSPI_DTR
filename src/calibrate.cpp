@@ -67,7 +67,7 @@ void calibrate(uint32_t per_y, CalSource src)
   }
   const String what = src == CAL_HARVEST ? " reads of each of " + String(harv_count) + " harvested transfers of "
                                          : String(pattern ? " pattern" : " PRBS") + " reads of ";
-  Serial.println("CAL: k" + String(ospi::cfg.delay_tap) + ", y1..y128, " + String(per_y) + what + String(n) + " bytes per y, " + String(ospi::cfg.lines) + " line(s), " + String(ospi::cfg.clk_mhz) + " MHz, DQS " + (au::cfg.dqs ? "on" : "off"));
+  Serial.println("CAL: k" + String(ospi::cfg.delay_tap) + ", y1..y128, " + String(per_y) + what + String(n) + " bytes per y, " + String(ospi::cfg.lines) + " line(s) " + data_mode_name() + ", " + String(ospi::cfg.clk_mhz) + " MHz, DQS " + (au::cfg.dqs ? "on" : "off"));
   if (src == CAL_PATTERN && ctx_cfg.on) {
     Serial.println("CAL: patterns: " + context_desc() + ", in " + String(CTX_VARIANTS) + " random surroundings");
   }
@@ -266,6 +266,12 @@ static uint8_t cal_write(uint32_t seed, uint32_t n)
 // tap to its middle plus the CLK tap (the line with the earliest middle gets
 // data tap 0). An s stops early once every line in use has 10 bad writes.
 // Any character received stops it (the taps are then set back).
+// SDR data (s1/s2): only s >= 0; s < 0 is skipped (no CALW line, counted as
+// bad). A CLK tap delays the Au's read data too, which the Nucleo doesn't
+// follow without DQS, and at 140 MHz j31 also broke the Au's instruction
+// sampling: the 0xD0 that should move on was lost, the Au stayed at j31 and
+// every later s failed (autocal_20261211_165546), while writes at j0 i15
+// were clean.
 // harvested (cwh<n>): instead of per_s writes with new seeds, per_s writes
 // of each harvested transfer (hp<seed>:<i> only: the Au can check PRBS data
 // alone), in list order; the rest is the same. loop_test.py --wauto uses
@@ -302,7 +308,11 @@ void calibrate_write(uint32_t per_s, bool harvested)
   }
   const String what = harvested ? " writes of each of " + String(harv_count) + " harvested PRBS transfers of "
                                 : String(" PRBS writes of ");
-  Serial.println("CALW: s-31..s31 (data tap - CLK tap), " + String(per_s) + what + String(n) + " bytes per s, " + String(ospi::cfg.lines) + " line(s), " + String(ospi::cfg.clk_mhz) + " MHz, fill " + fill_names[(uint32_t)ospi::cfg.access] + ", per line");
+  const int32_t s_lo = ospi::cfg.sdr ? 0 : -31; // see above
+  Serial.println("CALW: s-31..s31 (data tap - CLK tap), " + String(per_s) + what + String(n) + " bytes per s, " + String(ospi::cfg.lines) + " line(s) " + data_mode_name() + ", " + String(ospi::cfg.clk_mhz) + " MHz, fill " + fill_names[(uint32_t)ospi::cfg.access] + ", per line");
+  if (s_lo > -31) {
+    Serial.println("CALW: note: SDR data, only s" + String(s_lo) + "..s31 (CLK tap 0)");
+  }
   const uint32_t total = harvested ? per_s * harv_count : per_s; // writes per s
   au::warmup();
   au::AuStatus st = {};
@@ -329,6 +339,14 @@ void calibrate_write(uint32_t per_s, bool harvested)
     uint32_t* bl = bad_line[sk + 31];
     uint32_t ba = 0, done = 0;
     memset(bl, 0, 8 * sizeof(uint32_t));
+    if (sk < s_lo) {
+      // not measured: bad on every line, so no clean run includes it
+      bad_any[sk + 31] = 9999;
+      for (int k = 0; k < 8; k++) {
+        bl[k] = 9999;
+      }
+      continue;
+    }
     bool ok = au::set_skew(sk) && au::read_status(st, true) && st.clk_tap == au::skew_clk(sk);
     for (int k = 0; ok && k < 8; k++) {
       ok = st.taps[k] == au::skew_data(sk);
@@ -400,7 +418,7 @@ void calibrate_write(uint32_t per_s, bool harvested)
     }
     mid[k] = a + (b - a) / 2;
     Serial.println("CALW: IO" + String(k) + " clean s" + String(a) + "..s" + String(b) + " (" + String(b - a + 1) + " values), middle s" + String(mid[k]));
-    if (a == -31 || b == 31) {
+    if (a == s_lo || b == 31) {
       note = ", a run reaches the end of the sweep: its real middle may lie beyond";
     }
   }

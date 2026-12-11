@@ -20,7 +20,7 @@ PlatformIO, `env:nucleo_h723zg`, STM32duino Arduino with direct `HAL_OSPI_*`
 calls, `upload_protocol = stlink`. `Serial` is USART3, the ST-LINK virtual COM
 port, at 115200 baud.
 
-## Where it ended up (2026-12-10)
+## Where it ended up (2026-12-11)
 
 The rest of this README is in the order things were tried. The outcome,
 firmware side (the link and calibration results are in the Au README,
@@ -63,9 +63,19 @@ firmware side (the link and calibration results are in the Au README,
   (opcodes, padding, loop/PRBS/status, input delays), `src/` the test
   driver (serial commands, loop tests, calibrations). `loop_test.py` and
   `autocal.py` in the Au project drive it.
+- **SDR data too** (2026-12-11, `s<n>`): `s1` SDR, `s2` SDR with the
+  sample shift (`ospi::Config::sdr` / `sshift`, applied in `set_clk`:
+  DHQC off, `SSHIFT`; `au_ospi` uses the Au's SDR opcodes, 1 byte of write
+  padding, never DQS). With the Au bitstream of 2026-12-11, `s2` with
+  delay block tap `k2` is clean up to 140 MHz (the DS13313 SDR rating),
+  MDMA keeping CLK continuous; `s1` has no clean `y` at 80 MHz. The write
+  calibration (`cw<n>`) skips `s < 0` in SDR: a CLK tap on the Au also
+  delays its read data, which the Nucleo can't follow without DQS, and at
+  140 MHz `j31` broke the Au's instruction sampling. Results: the Au
+  README, "SDR on hardware".
 
-Left open: using `lib/ospi_host` in the SDR firmware (Nucleo_OSPI);
-memory-mapped reads.
+Left open: memory-mapped reads. (Using `lib/ospi_host` in the SDR
+firmware Nucleo_OSPI is no longer needed: SDR is part of this firmware.)
 
 ## Pin choice
 
@@ -202,9 +212,11 @@ prescaler of 2 also matters for DHQC, which must not be used with prescaler 1
 (register value 0). CLK starts at 10 MHz. The cap is 140 MHz (the SDR limit),
 above the DTR rating, for experiments.
 
-**Fixed settings:** DTR data (`DDTR`), SDR instruction, DHQC on, sample shift
-off (RM0468: `SSHIFT` must be 0 with DTR data), Micron memory type (bytes in
-order; Macronix mode swaps byte pairs in octal DTR).
+**Fixed settings:** SDR instruction and address, Micron memory type (bytes
+in order; Macronix mode swaps byte pairs in octal DTR). DTR data (`DDTR`,
+`s0`, the default): DHQC on, sample shift off (RM0468: `SSHIFT` must be 0
+with DTR data). SDR data (`s1`/`s2`, since 2026-12-11): DHQC off, sample
+shift off (`s1`) or on (`s2`), no DQS.
 
 **Serial commands** (end with a newline):
 
@@ -212,6 +224,7 @@ order; Macronix mode swaps byte pairs in octal DTR).
 | -------- | -------------------------------------------------------- |
 | `f<MHz>` | set CLK, e.g. `f50` (2..140)                             |
 | `l<n>`   | data bus width: `l1`, `l4` or `l8`                       |
+| `s<n>`   | data mode: `s0` DTR (default), `s1` SDR, `s2` SDR with the sample shift (as `s1` in Nucleo_OSPI). SDR uses the Au's SDR opcodes (Au bitstream of 2026-12-11 or later), never DQS; `r<n>`, the calibrations and `i`/`j` work the same. Calibrate SDR separately |
 | `d<n>`   | dummy cycles before read data, 0..31 (the Au needs 8)    |
 | `q<n>`   | DQS for reads: `q0` off (default), `q1` on               |
 | `y<n>`   | delay block: `y0` bypassed, `y1`..`y128` unit delay n-1; see below |
@@ -238,7 +251,8 @@ order; Macronix mode swaps byte pairs in octal DTR).
 | `cw<n>`  | calibrate the Au's write sampling per IO line with n PRBS writes per skew value (default 1000), see below |
 | `cwh<n>` | the same with the harvested PRBS transfers (`hp<seed>:<i>`): n writes of each per skew value (default 100), see below |
 
-There is no `s<n>` any more: DTR needs the sample shift off.
+`s<n>` is no longer the sample shift alone (Nucleo_OSPI): DTR needs it off,
+so it only exists as SDR mode `s2`.
 
 **Loopback test** (`r<n>`, driven by AlchitryAuTests
 `nucleo_ospi_dtr/loop_test.py`): per transfer the Nucleo writes

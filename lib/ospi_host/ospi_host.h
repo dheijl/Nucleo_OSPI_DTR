@@ -1,16 +1,18 @@
 // OCTOSPI1 host driver for the STM32H723: an 8-bit SDR instruction on IO0,
-// an optional 32-bit SDR address on IO0, dummy cycles, then DTR data on 1, 4
-// or 8 lines, optionally with DQS. It knows nothing about the device's
-// opcodes or data (that is au_ospi in Nucleo_OSPI_DTR).
+// an optional 32-bit SDR address on IO0, dummy cycles, then DTR (or, with
+// Config::sdr, SDR) data on 1, 4 or 8 lines, optionally with DQS. It knows
+// nothing about the device's opcodes or data (that is au_ospi in
+// Nucleo_OSPI_DTR).
 //
 // HAL and CMSIS only: no Arduino, no printing. Failures come back as return
 // values; last_failure() and hal_error() say what went wrong.
 //
 // Fixed choices (ospi_host.cpp): OCTOSPIM port 1 (CLK, NCS, DQS, IO0..IO7);
-// kernel clock PLL2R = 2 x CLK, prescaler 2, so any whole MHz; DHQC on and
-// no sample shift (DTR data); FIFO threshold 16 bytes; DEVSIZE 32; MDMA
-// channel 0 for Access::Mdma / MdmaQuiet; DWT cycle counter for PhaseTime
-// (the application enables it).
+// kernel clock PLL2R = 2 x CLK, prescaler 2, so any whole MHz; DTR data:
+// DHQC on and no sample shift; SDR data: DHQC off, sample shift as
+// Config::sshift; FIFO threshold 16 bytes; DEVSIZE 32; MDMA channel 0 for
+// Access::Mdma / MdmaQuiet; DWT cycle counter for PhaseTime (the application
+// enables it).
 #pragma once
 #include "stm32h7xx_hal.h"
 #include <stddef.h>
@@ -39,11 +41,19 @@ struct Pin {
 enum class Access : uint32_t { Hal = 0, Cpu = 1, Mdma = 2, MdmaQuiet = 3 };
 
 // The settings. lines and the access settings are used from the next
-// command / data phase on; clk_mhz, delay and delay_tap take effect in
-// set_clk (which sets clk_mhz).
+// command / data phase on; clk_mhz, sdr, sshift, delay and delay_tap take
+// effect in set_clk (which sets clk_mhz).
 struct Config {
   uint32_t clk_mhz = 0;
   uint32_t lines = 1;       // data lines: 1, 4 or 8
+  // SDR data (one transfer per CLK cycle) instead of DTR; the instruction
+  // and address are SDR either way. DHQC is off with SDR data (it delays the
+  // outputs a quarter cycle in DTR only).
+  bool sdr = false;
+  // SDR only (RM0468: SSHIFT must be 0 with DTR data): sample the read data
+  // half a cycle later, at the falling edge after the one it is normally
+  // sampled on
+  bool sshift = false;
   // delay block (DLYB) on the sampling clock, or on DQS when a command uses
   // it: 0 = bypassed, n = unit delay n - 1, not calibrated (see dlyb_init)
   uint32_t delay = 0;
@@ -114,7 +124,8 @@ void clear_failure();
 // TC is seen (reads: TC itself, even when the MDMA is still emptying the
 // FIFO); ideal = the bus cycles at clk_mhz (8 SDR instruction cycles, the
 // dummy cycles on reads, the data at 2 x lines bits per cycle; not the
-// address phase); excess = measured - ideal, in CPU cycles. The smallest
+// address phase; SDR data: lines bits per cycle); excess = measured - ideal,
+// in CPU cycles. The smallest
 // excess is the fixed overhead (start latency, end detection); more than
 // that = CLK stopped (FIFO empty/full) or late end detection.
 // pre / post: CPU cycles before and after it in the same call (sums):

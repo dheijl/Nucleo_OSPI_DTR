@@ -601,7 +601,7 @@ static bool mdma_wait(bool write, uint32_t len, uint32_t t0, bool* stalled, bool
 // Ideal data phase length in CPU cycles (see PhaseTime).
 static uint32_t phase_ideal(uint32_t n, bool write)
 {
-  uint32_t clk_cycles = 8 + (write ? 0 : cmd_dummy) + n * 4 / cfg.lines;
+  uint32_t clk_cycles = 8 + (write ? 0 : cmd_dummy) + n * (cfg.sdr ? 8 : 4) / cfg.lines;
   return (uint32_t)((uint64_t)clk_cycles * SystemCoreClock / (cfg.clk_mhz * 1000000ULL));
 }
 
@@ -884,8 +884,11 @@ static Status ospi_init()
   hospi.Init.ClockMode = HAL_OSPI_CLOCK_MODE_0; // CLK low while NCS is high
   hospi.Init.WrapSize = HAL_OSPI_WRAP_NOT_SUPPORTED;
   hospi.Init.ClockPrescaler = 2; // kernel clock / 2: 50% duty cycle
-  hospi.Init.SampleShifting = HAL_OSPI_SAMPLE_SHIFTING_NONE; // required with DTR data
-  hospi.Init.DelayHoldQuarterCycle = HAL_OSPI_DHQC_ENABLE;   // outputs 1/4 cycle after each edge
+  // DTR data: no sample shift (required), DHQC on (outputs 1/4 cycle after
+  // each edge). SDR data: DHQC off (DTR only), sample shift as cfg.sshift.
+  hospi.Init.SampleShifting = cfg.sdr && cfg.sshift ? HAL_OSPI_SAMPLE_SHIFTING_HALFCYCLE
+                                                    : HAL_OSPI_SAMPLE_SHIFTING_NONE;
+  hospi.Init.DelayHoldQuarterCycle = cfg.sdr ? HAL_OSPI_DHQC_DISABLE : HAL_OSPI_DHQC_ENABLE;
   hospi.Init.ChipSelectBoundary = 0;
   hospi.Init.DelayBlockBypass = cfg.delay ? HAL_OSPI_DELAY_BLOCK_USED : HAL_OSPI_DELAY_BLOCK_BYPASSED;
   hospi.Init.MaxTran = 0;
@@ -965,7 +968,7 @@ bool command(uint8_t op, uint32_t ndummy, uint32_t nbytes, bool dqs,
   c.AlternateBytesMode = HAL_OSPI_ALTERNATE_BYTES_NONE;
   c.DataMode = nbytes ? dmode : HAL_OSPI_DATA_NONE; // 0: no data phase (0xD0)
   c.NbData = nbytes;
-  c.DataDtrMode = HAL_OSPI_DATA_DTR_ENABLE;
+  c.DataDtrMode = cfg.sdr ? HAL_OSPI_DATA_DTR_DISABLE : HAL_OSPI_DATA_DTR_ENABLE;
   c.DummyCycles = ndummy;
   cmd_dummy = ndummy;
   c.DQSMode = dqs ? HAL_OSPI_DQS_ENABLE : HAL_OSPI_DQS_DISABLE;

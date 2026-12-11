@@ -13,6 +13,12 @@
 // Serial commands (end with a newline):
 //   f<MHz>   set CLK, e.g. "f50" (whole MHz, 2..ospi::MAX_CLK_MHZ)
 //   l<n>     data bus width: l1, l4 or l8 (the instruction is always 1 line)
+//   s<n>     data mode: s0 = DTR (default), s1 = SDR, s2 = SDR with the
+//            OCTOSPI's sample shift (reads sampled half a cycle later, as
+//            s1 in Nucleo_OSPI). SDR uses the Au's SDR opcodes (an Au
+//            bitstream from 2026-12-11 on), no DHQC and never DQS (q is
+//            ignored); everything else (r<n>, the calibrations, i/j) works
+//            the same. Calibrate SDR separately: other y and taps.
 //   d<n>     dummy cycles before the read data, 0..31. Must equal DUMMY
 //            in the Au's alchitry_top.sv (8, allowed 2..15; changing it
 //            there needs a rebuild and reflash), or every READ is shifted.
@@ -120,15 +126,15 @@
 //       seed: address phase or opcode), or STATUS (no two status reads
 //       agreed, so the result is unknown).
 //
-// There is no sample shift (s<n> in Nucleo_OSPI): RM0468 requires SSHIFT = 0
+// DTR has no sample shift (s2 is SDR only): RM0468 requires SSHIFT = 0
 // with DTR data; the OCTOSPI then samples half a cycle after the edge the Au
 // sends on. The Au's clock-to-out time plus the wires (~8-10 ns) is longer
 // than that above ~50 MHz, so without DQS the delay block (y, k) must make up
 // the difference. With DQS (q1) the Au sends a strobe with the data and the
 // delay block centres it (about a quarter period, RM0468).
 //
-// DHQC is always on (DS13313: needed for the DTR rates): the OCTOSPI changes
-// its outputs a quarter cycle after each edge. It needs a prescaler of at
+// DHQC is on with DTR data (DS13313: needed for the DTR rates): the OCTOSPI
+// changes its outputs a quarter cycle after each edge (off with s1/s2). It needs a prescaler of at
 // least 2 (register value 1), which this uses.
 //
 // CLK: OCTOSPI1's kernel clock comes from PLL2R at 2 x CLK, and the OCTOSPI
@@ -298,6 +304,12 @@ bool set_clk(uint32_t mhz, bool quiet)
   return s == ospi::Status::Ok;
 }
 
+// "DTR", "SDR" or "SDR with sample shift" (s0, s1, s2)
+const char* data_mode_name()
+{
+  return !ospi::cfg.sdr ? "DTR" : ospi::cfg.sshift ? "SDR with sample shift" : "SDR";
+}
+
 // print the current CLK rate and bus settings
 void print_settings()
 {
@@ -308,9 +320,9 @@ void print_settings()
   if (ospi::cfg.delay) {
     dly = "y" + String(ospi::cfg.delay) + " k" + String(ospi::cfg.delay_tap) + " (tap " + String(ospi::cfg.delay_tap) + ", unit " + String(ospi::cfg.delay - 1) + ", not calibrated)";
   }
-  Serial.println("Bus: " + String(ospi::cfg.lines) + " line(s) DTR, " + String(au::cfg.dummy) + " dummy cycles, DQS " + (au::cfg.dqs ? "on" : "off") + ", delay block " + dly + ", warmup " + String(au::cfg.warmup_bytes) + " bytes, write " + (echo_mode ? "echo" : "fox") + ", fill " + fill_names[(uint32_t)ospi::cfg.access]
+  Serial.println("Bus: " + String(ospi::cfg.lines) + " line(s) " + data_mode_name() + ", " + String(au::cfg.dummy) + " dummy cycles, DQS " + (au::cfg.dqs ? (ospi::cfg.sdr ? "ignored (SDR)" : "on") : "off") + ", delay block " + dly + ", warmup " + String(au::cfg.warmup_bytes) + " bytes, write " + (echo_mode ? "echo" : "fox") + ", fill " + fill_names[(uint32_t)ospi::cfg.access]
                  + (ospi::cfg.access >= ospi::Access::Mdma ? String(" (") + burst_names[ospi::cfg.mdma_burst] + ", read request " + String(ospi::cfg.mdma_rd_req) + " bytes, write tail " + tail_names[ospi::cfg.mdma_tail] + ")" : String("")));
-  if (au::cfg.dqs && ospi::cfg.lines != 8) {
+  if (au::cfg.dqs && ospi::cfg.lines != 8 && !ospi::cfg.sdr) {
     // the Au and the wiring are fine: 1 line with DQS read back only the
     // bits of 2 CLK cycles per byte, in the wrong places (2026-12-10)
     Serial.println("Warning: DQS with " + String(ospi::cfg.lines) + " line(s): not supported by the STM32H72x (ES0491 2.8.8: only octal reads work with DQS), reads may be corrupted");
@@ -334,6 +346,8 @@ struct Setting {
 static const Setting settings[] = {
   { 'l', [](uint32_t v) { return v == 1 || v == 4 || v == 8; }, [](uint32_t v) { ospi::cfg.lines = v; }, false,
     "bus width must be 1, 4 or 8" },
+  { 's', [](uint32_t v) { return v <= 2; }, [](uint32_t v) { ospi::cfg.sdr = v != 0; ospi::cfg.sshift = v == 2; }, true,
+    "data mode must be 0 (DTR), 1 (SDR) or 2 (SDR with sample shift)" },
   { 'd', [](uint32_t v) { return v <= 31; }, [](uint32_t v) { au::cfg.dummy = v; }, false,
     "dummy cycles must be 0..31" },
   { 'q', nullptr, [](uint32_t v) { au::cfg.dqs = v != 0; }, false, nullptr },
@@ -431,7 +445,7 @@ static bool poll_commands()
       apply_setting(line[0], v);
       break;
     }
-    if (line[0] != 0 && strchr("fldqkyw", line[0])) {
+    if (line[0] != 0 && strchr("fldqkyws", line[0])) {
       au::request_warmup();
     }
     if (line[0] == 'r' || line[0] == 'c') {

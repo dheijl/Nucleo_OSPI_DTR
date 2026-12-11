@@ -388,7 +388,7 @@ void loop_run(uint32_t count)
     Serial.println(end + " ms 0 refused");
     return;
   }
-  Serial.println("LOOP: " + (count ? String(count) : String("until stopped,")) + " transfers of " + String(n) + " bytes, seed " + String(run_cfg.seed) + (run_cfg.only ? ", only transfer " + String(run_cfg.only) : String("")) + ", " + String(ospi::cfg.lines) + " line(s), mode " + mode_names[run_cfg.mode]);
+  Serial.println("LOOP: " + (count ? String(count) : String("until stopped,")) + " transfers of " + String(n) + " bytes, seed " + String(run_cfg.seed) + (run_cfg.only ? ", only transfer " + String(run_cfg.only) : String("")) + ", " + String(ospi::cfg.lines) + " line(s) " + data_mode_name() + ", mode " + mode_names[run_cfg.mode]);
   au::warmup();
   ospi::reset_stats();
   steps = {};

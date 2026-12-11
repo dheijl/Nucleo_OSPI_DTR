@@ -4,21 +4,26 @@
 //
 // Transaction format: 8-bit SDR instruction on 1 line, no address (except
 // the PRBS opcodes: a 32-bit SDR seed on 1 line), dummy cycles only before
-// read data, DTR data on ospi::cfg.lines lines. The opcode gives the width
-// (made-up opcodes, different from Nucleo_OSPI's SDR ones):
-//                    1 line  4 lines  8 lines
-// write (-> Au)       0x0E    0x3E     0x8E
-// read  (Au ->)       0x0D    0x6D     0x8D
+// read data, DTR data (or with ospi::cfg.sdr SDR data) on ospi::cfg.lines
+// lines. The opcode gives the width and the data mode (made-up DTR
+// opcodes; the SDR ones are Nucleo_OSPI's, plus PRBS and status):
+//                    DTR data                 SDR data
+//                    1 line  4 lines  8 lines  1 line  4 lines  8 lines
+// write (-> Au)       0x0E    0x3E     0x8E     0x02    0x32     0x82
+// read  (Au ->)       0x0D    0x6D     0x8D     0x03    0x6B     0x8B
 // loop write/read     normal opcode + 0x10
-// PRBS write          0xA1    0xA4     0xA8  (+ seed)
-// PRBS read           0xB1    0xB4     0xB8  (+ seed)
-// status read         0xC1    0xC4     0xC8
-// set Au input delay  0xD0 (+ tap and line mask, no data)
+// PRBS write          0xA1    0xA4     0xA8     0xE1    0xE4     0xE8  (+ seed)
+// PRBS read           0xB1    0xB4     0xB8     0xF1    0xF4     0xF8  (+ seed)
+// status read         0xC1    0xC4     0xC8     0x51    0x54     0x58
+// set Au input delay  0xD0 (+ tap and line mask, no data; both modes)
+// An Au bitstream from before 2026-12-11 knows only the DTR opcodes: SDR
+// transfers then read 0xFF and status reads fail.
 //
-// Writes send write_pad() bytes more than the data (1, or 2 on 8 lines to
-// keep the length even): the Au stores each data cycle at the falling edge
-// after it, so it needs one more cycle after the last data. The caller's
-// buffer must hold write_pad() bytes of 0xFF after the n data bytes.
+// Writes send write_pad() bytes more than the data (1, or 2 on 8 lines DTR
+// to keep the length even): the Au stores each data cycle at the falling
+// edge after it, so it needs one more cycle after the last data. The
+// caller's buffer must hold write_pad() bytes of 0xFF after the n data bytes.
+// cfg.dqs is ignored with SDR data (reads never use DQS then).
 //
 // On a failed transfer the functions return false and leave ospi::abort()
 // to the caller (except warmup, read_status and set_delay, which abort
@@ -82,7 +87,8 @@ void prbs_fill(uint32_t seed, uint8_t* p, uint32_t n);
 // p[0..n) == the PRBS of seed, generated on the fly (no buffer, no memcmp)
 bool prbs_equal(uint32_t seed, const uint8_t* p, uint32_t n);
 // A seed the bus and the Au can use: even (in octal DTR the OCTOSPI clears
-// address bit 0, RM0468 25.4.8, also with DQS on), and not in the top 64 KB
+// address bit 0, RM0468 25.4.8, also with DQS on; kept even in SDR too, so a
+// run's seeds don't depend on the mode), and not in the top 64 KB
 // (with DEVSIZE 32 an address + length past 0xFFFFFFFF is an invalid
 // access: TEF, and the data phase never ends). Top bit cleared there.
 // 64 KB = the longest PRBS write the Au can check (16-bit count); was 1 KB

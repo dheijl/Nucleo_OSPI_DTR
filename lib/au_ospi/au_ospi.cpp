@@ -10,23 +10,34 @@ Config cfg;
 static bool need_warmup = true;
 static uint8_t warmup_buf[WARMUP_MAX]; // the warmup's data is thrown away
 
+// the opcodes for ospi::cfg.lines and ospi::cfg.sdr (see au_ospi.h)
 static uint8_t write_op()
 {
+  if (ospi::cfg.sdr) {
+    return ospi::cfg.lines == 8 ? 0x82 : ospi::cfg.lines == 4 ? 0x32 : 0x02;
+  }
   return ospi::cfg.lines == 8 ? 0x8E : ospi::cfg.lines == 4 ? 0x3E : 0x0E;
 }
 static uint8_t read_op()
 {
+  if (ospi::cfg.sdr) {
+    return ospi::cfg.lines == 8 ? 0x8B : ospi::cfg.lines == 4 ? 0x6B : 0x03;
+  }
   return ospi::cfg.lines == 8 ? 0x8D : ospi::cfg.lines == 4 ? 0x6D : 0x0D;
 }
-static uint8_t prbs_write_op() { return 0xA0 | ospi::cfg.lines; }
-static uint8_t prbs_read_op() { return 0xB0 | ospi::cfg.lines; }
-static uint8_t status_op() { return 0xC0 | ospi::cfg.lines; }
+static uint8_t prbs_write_op() { return (ospi::cfg.sdr ? 0xE0 : 0xA0) | ospi::cfg.lines; }
+static uint8_t prbs_read_op() { return (ospi::cfg.sdr ? 0xF0 : 0xB0) | ospi::cfg.lines; }
+static uint8_t status_op() { return (ospi::cfg.sdr ? 0x50 : 0xC0) | ospi::cfg.lines; }
 constexpr uint8_t LOOP = 0x10; // loop opcode = normal opcode + LOOP
 
-// extra bytes at the end of a write (the Au needs one more CLK cycle)
+// DQS for reads: never with SDR data
+static bool dqs() { return cfg.dqs && !ospi::cfg.sdr; }
+
+// extra bytes at the end of a write (the Au needs one more CLK cycle; 1 byte
+// is at least one cycle on any width, 2 keep octal DTR lengths even)
 uint32_t write_pad()
 {
-  return ospi::cfg.lines == 8 ? 2 : 1;
+  return ospi::cfg.lines == 8 && !ospi::cfg.sdr ? 2 : 1;
 }
 
 void request_warmup()
@@ -37,7 +48,7 @@ void request_warmup()
 void warmup(bool loop)
 {
   if (need_warmup && cfg.warmup_bytes) {
-    if (!(ospi::command(read_op() + (loop ? LOOP : 0), cfg.dummy, cfg.warmup_bytes, cfg.dqs)
+    if (!(ospi::command(read_op() + (loop ? LOOP : 0), cfg.dummy, cfg.warmup_bytes, dqs())
           && ospi::receive(warmup_buf))) {
       ospi::abort();
     }
@@ -47,7 +58,7 @@ void warmup(bool loop)
 
 bool read(uint8_t* data, uint32_t n)
 {
-  return ospi::command(read_op(), cfg.dummy, n, cfg.dqs)
+  return ospi::command(read_op(), cfg.dummy, n, dqs())
     && ospi::receive(data);
 }
 
@@ -76,7 +87,7 @@ bool loop_read(uint8_t* data, uint32_t n)
   for (; k < n; k++) {
     data[k] = 0;
   }
-  return ospi::command(read_op() + LOOP, cfg.dummy, n, cfg.dqs)
+  return ospi::command(read_op() + LOOP, cfg.dummy, n, dqs())
     && ospi::receive(data);
 }
 
@@ -209,7 +220,7 @@ uint32_t valid_seed(uint32_t s)
 
 bool prbs_read(uint32_t seed, uint8_t* data, uint32_t n)
 {
-  return ospi::command(prbs_read_op(), cfg.dummy, n, cfg.dqs, true, seed)
+  return ospi::command(prbs_read_op(), cfg.dummy, n, dqs(), true, seed)
     && ospi::receive(data);
 }
 
@@ -227,7 +238,7 @@ static uint32_t be16(const uint8_t* p) { return p[0] << 8 | p[1]; }
 static bool status_read_raw(uint8_t* b)
 {
   memset(b, 0, STATUS_LEN);
-  bool ok = ospi::command(status_op(), cfg.dummy, STATUS_LEN, cfg.dqs)
+  bool ok = ospi::command(status_op(), cfg.dummy, STATUS_LEN, dqs())
     && ospi::receive(b);
   if (!ok) {
     ospi::abort();

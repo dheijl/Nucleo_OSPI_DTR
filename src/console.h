@@ -3,6 +3,7 @@
 #include <Arduino.h>
 
 void print_settings();
+const char* data_mode_name(); // "DTR", "SDR" or "SDR with sample shift" (s<n>)
 // ospi::set_clk with the messages (and the settings unless quiet)
 bool set_clk(uint32_t mhz, bool quiet = false);
 // names of the u<n>, b<n> and a<n> settings
