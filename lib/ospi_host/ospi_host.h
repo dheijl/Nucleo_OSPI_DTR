@@ -99,7 +99,9 @@ bool receive(uint8_t* data);
 
 // After a failed command or data phase: HAL_OSPI_Abort. Without it the HAL
 // stays busy after a timeout and refuses every later transfer (error 0x10).
-void abort();
+// True: ready for the next command. False: the OCTOSPI didn't stop (or
+// set_clk() was never called); only set_clk() can help then.
+bool abort();
 uint32_t hal_error(); // HAL_OSPI_GetError: 1 = timeout, 2 = transfer, 0x10 = busy, 4 = DMA
 uint32_t sr();        // the OCTOSPI's SR now
 

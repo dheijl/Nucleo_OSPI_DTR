@@ -8,7 +8,8 @@
 #include "loop_test.h"
 #include "console.h"
 
-// the longest run of k in [lo, hi] with bad(k) == 0; false if none
+// Finds the longest run of k in [lo, hi] with bad(k) == 0 and returns its
+// ends in a and b (the first one if there are several). False if none.
 template <typename F>
 static bool longest_clean(int32_t lo, int32_t hi, F bad, int32_t& a, int32_t& b)
 {
@@ -30,7 +31,7 @@ static bool longest_clean(int32_t lo, int32_t hi, F bad, int32_t& a, int32_t& b)
 // transfers or a failed transfer), then set y to the middle of the longest
 // run of y values without a bad transfer. Only reads depend on y.
 //  - c<n>: PRBS reads (fresh data per read, tests nothing else).
-//  - cp<n>: reads of the 12 buffers above (pattern_fill), stored once
+//  - cp<n>: reads of the 12 buffers of pattern_fill (test_data.cpp), stored once
 //    per y and variant with a loop write (writes don't depend on y, so a
 //    write error would show at every y). 256 bytes, meant for 8 lines.
 //    Also counts the bad reads per IO line.
@@ -167,6 +168,7 @@ void calibrate(uint32_t per_y, CalSource src)
     ospi::cfg.delay = (best_a + best_b) / 2;
     String note;
     if (best_b == 128) {
+      // SUSPECT: at k12 (the highest tap) this suggests k13, which k refuses
       note = ", the run reaches y128: its real middle may be higher, try k" + String(ospi::cfg.delay_tap + 1);
     }
     else if (best_a == 1) {
@@ -179,6 +181,8 @@ void calibrate(uint32_t per_y, CalSource src)
   au::request_warmup();
 }
 
+// Prints the input delay taps the Au reported in st (IO0..IO7 and CLK), or
+// that its bitstream doesn't have them (0xFF).
 static void print_taps(const au::AuStatus& st)
 {
   if (st.taps[0] == 0xFF) {
@@ -194,7 +198,10 @@ static void print_taps(const au::AuStatus& st)
   Serial.println(st.clk_tap == 0xFF ? String("none (older bitstream)") : String(st.clk_tap));
 }
 
-// i<n>[:<hex mask>] (data lines) or j<n> (CLK)
+// Handles i<n>[:<hex mask>] (data lines) and j<n> (clk: the CLK input); arg
+// is the text after the letter. Sets the tap, then prints the Au's taps.
+// SUSPECT: a mask of 0 or without hex digits ("i3:0", "i3:x") isn't refused
+// as the message says, but sets all lines.
 void set_input_delay(const char* arg, bool clk)
 {
   char* end;
@@ -233,6 +240,8 @@ static uint8_t bad_lines(uint8_t bits)
   return bits ? 0x01 : 0;
 }
 
+// The IO lines in use as a mask (bit n = IOn) for the current bus width:
+// all 8, IO0..IO3, or IO0 only.
 static uint8_t active_lines() { return ospi::cfg.lines == 8 ? 0xFF : ospi::cfg.lines == 4 ? 0x0F : 0x01; }
 
 // One PRBS write (of the given seed) for the write calibration, then the
@@ -422,6 +431,9 @@ void calibrate_write(uint32_t per_s, bool harvested)
       note = ", a run reaches the end of the sweep: its real middle may lie beyond";
     }
   }
+  // SUSPECT: the results of set_delay below are ignored, so "set" or "taps set
+  // back" is printed even if one failed. Only the taps line after it (read
+  // back from the Au) shows the real state.
   if (stopped || bad_k >= 0) {
     for (int k = 0; k < 8; k++) {
       au::set_delay(old_taps[k], 1 << k);

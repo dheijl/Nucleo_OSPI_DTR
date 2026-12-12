@@ -9,6 +9,8 @@ ContextConfig ctx_cfg;
 Harvested harv[HARV_MAX];
 uint32_t harv_count = 0;
 
+// Scrambles x (multiply / xorshift hash), so that consecutive transfer
+// numbers give unrelated seeds.
 static uint32_t mix32(uint32_t x)
 {
   x ^= x >> 16;
@@ -19,7 +21,8 @@ static uint32_t mix32(uint32_t x)
   return x;
 }
 
-// the loopback data of transfer i: xorshift32, seeded from seed and i
+// Fills p with the n bytes of loopback data of transfer i: xorshift32,
+// seeded from seed and i, so the same arguments always give the same data.
 void loop_data(uint32_t seed, uint32_t i, uint8_t* p, uint32_t n)
 {
   uint32_t s = mix32(seed * 0x9E3779B9U + i);
@@ -53,7 +56,8 @@ uint32_t xfer_seed_of(uint32_t seed, uint32_t i)
   return au::valid_seed(mix32(seed * 0x9E3779B9U + i));
 }
 
-// the data of harvested transfer k: what it sent when it failed
+// Fills p with the first n bytes of harvested transfer k (PRBS or loopback
+// data): what was on the bus when it failed, if n is the length it had then.
 void harvest_fill(uint32_t k, uint8_t* p, uint32_t n)
 {
   const Harvested& h = harv[k];
@@ -65,7 +69,8 @@ void harvest_fill(uint32_t k, uint8_t* p, uint32_t n)
   }
 }
 
-// h<seed>:<i> | hp<seed>:<i> | hc | h | h?  (see the top of this file)
+// Handles h<seed>:<i>, hp<seed>:<i>, hc, h and h? (see the top of main.cpp);
+// a is the text after the h. Adding a transfer prints nothing if it works.
 void harvest_cmd(const char* a)
 {
   if (a[0] == 0 || a[0] == '?') {
@@ -123,6 +128,8 @@ void harvest_cmd(const char* a)
 //     FF -> all but line l).
 constexpr uint32_t PAT_CHUNKS = 144;
 
+// Writes the 3 bytes of chunk c (0..PAT_CHUNKS - 1) to t: 0..127 are the
+// crosstalk chunks, the rest the isolated pulses (see above).
 static void pattern_chunk(uint32_t c, uint8_t* t)
 {
   if (c < 128) {
@@ -146,7 +153,8 @@ static void pattern_chunk(uint32_t c, uint8_t* t)
   }
 }
 
-// bit i (0..126) of PRBS7, x^7 + x^6 + 1, from all ones
+// Bit i of the PRBS7 sequence (x^7 + x^6 + 1, from all ones), which repeats
+// every 127 bits. The sequence is computed once, at the first call.
 static uint8_t prbs7_bit(uint32_t i)
 {
   static uint8_t seq[127];
@@ -163,6 +171,8 @@ static uint8_t prbs7_bit(uint32_t i)
   return seq[i % 127];
 }
 
+// Fills p (PAT_LEN bytes) with generic buffer k, 8..11 (see above): PRBS7,
+// PRBS7 inverted, simultaneous switching, or long runs.
 static void pattern_generic(uint32_t k, uint8_t* p)
 {
   uint32_t at = 0;
@@ -225,13 +235,26 @@ static void pattern_generic(uint32_t k, uint8_t* p)
 constexpr uint32_t CTX_T = 4366010;
 constexpr uint32_t CTX_BYTE = 171;
 
+// The range a..b (inclusive) of real bytes that ctx_cfg selects around
+// CTX_BYTE, limited to the PAT_LEN bytes of the buffer.
+// a <= b always: context_cmd limits before and after, so CTX_BYTE + after
+// can't wrap.
+static void context_range(uint32_t& a, uint32_t& b)
+{
+  a = ctx_cfg.before >= CTX_BYTE ? 0 : CTX_BYTE - ctx_cfg.before;
+  b = CTX_BYTE + ctx_cfg.after >= PAT_LEN ? PAT_LEN - 1 : CTX_BYTE + ctx_cfg.after;
+}
+
+// Fills p (PAT_LEN bytes) with context buffer k: pseudo-random bytes that
+// differ per k, around the real bytes ctx_cfg selects, with one of those
+// flipped if ctx_cfg.ko is set.
 static void context_fill(uint32_t k, uint8_t* p)
 {
   static uint8_t real[PAT_LEN];
   loop_data(1, CTX_T, real, PAT_LEN);
   loop_data(0xBAC60000U + k, 0, p, PAT_LEN); // the surroundings
-  const uint32_t a = ctx_cfg.before >= CTX_BYTE ? 0 : CTX_BYTE - ctx_cfg.before;
-  const uint32_t b = CTX_BYTE + ctx_cfg.after >= PAT_LEN ? PAT_LEN - 1 : CTX_BYTE + ctx_cfg.after;
+  uint32_t a, b;
+  context_range(a, b);
   memcpy(p + a, real + a, b - a + 1);
   if (ctx_cfg.ko) {
     const int32_t at = (int32_t)CTX_BYTE + ctx_cfg.ko_at;
@@ -241,7 +264,9 @@ static void context_fill(uint32_t k, uint8_t* p)
   }
 }
 
-// "bytes 167..175 real (C7 50 81 FC [01] DB FE 0F AB), byte 168 inverted"
+// Describes the context setting for the cp header and the g command, e.g.
+// "bytes 167..175 of seed 1 transfer 4366010 real (C7 50 81 FC [01] DB FE 0F AB),
+// byte 168 inverted".
 String context_desc()
 {
   if (!ctx_cfg.on) {
@@ -249,8 +274,8 @@ String context_desc()
   }
   static uint8_t real[PAT_LEN];
   loop_data(1, CTX_T, real, PAT_LEN);
-  const uint32_t a = ctx_cfg.before >= CTX_BYTE ? 0 : CTX_BYTE - ctx_cfg.before;
-  const uint32_t b = CTX_BYTE + ctx_cfg.after >= PAT_LEN ? PAT_LEN - 1 : CTX_BYTE + ctx_cfg.after;
+  uint32_t a, b;
+  context_range(a, b);
   String d = "bytes " + String(a) + ".." + String(b) + " of seed 1 transfer " + String(CTX_T) + " real";
   if (b - a <= 16) {
     d += " (";
@@ -282,31 +307,47 @@ String context_desc()
   return d;
 }
 
-// g<L> | g<before>:<after>[:<k>[:<hex>]]  (a: after the g)
+// Handles g<L> and g<before>:<after>[:<k>[:<hex>]]: stores it in ctx_cfg and
+// prints the result. a is the text after the g. A negative length, or a byte
+// 171+k outside the buffer, is refused and leaves the setting as it was.
 void context_cmd(const char* a)
 {
-  const uint32_t v = strtoul(a, nullptr, 10);
+  ContextConfig c;
+  // signed, so that "-10" is seen as negative; too large a number becomes
+  // INT32_MAX, which is the whole transfer (context_range)
+  const int32_t before = strtol(a, nullptr, 10);
+  int32_t after = before;
   const char* c1 = strchr(a, ':');
-  ctx_cfg.ko = false;
   if (!c1) {
-    ctx_cfg.on = v != 0;
-    ctx_cfg.before = ctx_cfg.after = v;
+    c.on = before != 0;
   }
   else {
-    ctx_cfg.on = true;
-    ctx_cfg.before = v;
-    ctx_cfg.after = strtoul(c1 + 1, nullptr, 10);
+    c.on = true;
+    after = strtol(c1 + 1, nullptr, 10);
     const char* c2 = strchr(c1 + 1, ':');
     if (c2) {
-      ctx_cfg.ko = true;
-      ctx_cfg.ko_at = strtol(c2 + 1, nullptr, 10);
+      c.ko = true;
+      c.ko_at = strtol(c2 + 1, nullptr, 10);
       const char* c3 = strchr(c2 + 1, ':');
-      ctx_cfg.ko_mask = c3 ? (uint8_t)strtoul(c3 + 1, nullptr, 16) : 0xFF;
+      c.ko_mask = c3 ? (uint8_t)strtoul(c3 + 1, nullptr, 16) : 0xFF;
     }
   }
+  constexpr int32_t KO_MIN = -(int32_t)CTX_BYTE;
+  constexpr int32_t KO_MAX = (int32_t)(PAT_LEN - 1 - CTX_BYTE);
+  if (before < 0 || after < 0 || c.ko_at < KO_MIN || c.ko_at > KO_MAX) {
+    // not "cp context": loop_test.py takes that as accepted
+    Serial.println("g: lengths must be 0 or more, k " + String(KO_MIN) + ".." + String(KO_MAX) + "; setting unchanged");
+    return;
+  }
+  c.before = before;
+  c.after = after;
+  ctx_cfg = c;
   Serial.println("cp context: " + context_desc());
 }
 
+// Fills p (PAT_LEN bytes) with buffer k of cp<n>: a context buffer if g<L> is
+// on, else one of the 12 crafted ones (0..7 chunks, 8..11 generic). seed is
+// that of the pseudo-random background of 0..7.
 void pattern_fill(uint32_t k, uint8_t* p, uint32_t seed)
 {
   if (ctx_cfg.on) {

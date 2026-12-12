@@ -22,15 +22,20 @@ static const char* const kind_names[] = { "", "READ", "WRITE", "READ2", "SEED", 
 // (they use the same functions), but only r<n> resets and prints them.
 struct StepSums {
   uint64_t fill;   // test data: PRBS or loopback data (expected or to send)
-  uint64_t clear;  // memset of the receive buffer
+  uint64_t clear;  // fast_zero of the receive buffer (m1)
   uint64_t bus;    // the au:: calls of the transfer itself (command + data phase)
-  uint64_t check;  // memcmp
+  uint64_t check;  // comparing the received data
   uint64_t status; // m2: the Au's status read(s)
   uint64_t total;  // the whole iteration of loop_run
 };
 static StepSums steps;
+
+// The DWT cycle counter (CPU cycles, enabled in setup), for the step times.
+// Wraps after 2^32 cycles (7.8 s at 550 MHz); differences stay right below that.
 static inline uint32_t cyc() { return DWT->CYCCNT; }
 
+// The PRBS seed of transfer i with the current seed setting (z<n>); the
+// same i and z always give the same seed, so a transfer can be repeated.
 uint32_t xfer_seed(uint32_t i)
 {
   return xfer_seed_of(run_cfg.seed, i);
@@ -75,7 +80,8 @@ static void loop_report(uint32_t i, Kind kind, const uint8_t* got, const uint8_t
 }
 
 // ERR <i> XFER: the OCTOSPI transfer failed: the HAL error, and where
-// (ospi::last_failure); then aborts the transfer.
+// (ospi::last_failure); then aborts the transfer. i is the transfer number,
+// but calibrate passes y.
 void report_xfer(uint32_t i)
 {
   const uint32_t sr_now = ospi::sr();
@@ -103,6 +109,8 @@ void report_xfer(uint32_t i)
 
 // One loopback transfer (m0, m3): loop write, loop read, compare; on a
 // mismatch a second read tells READ / WRITE / READ2 apart (see loop_run).
+// SUSPECT: if that second read fails as a transfer, it is reported as READ2
+// (both reads wrong, differently), not as a failed transfer.
 static Kind xfer_loop(uint32_t i, uint32_t n)
 {
   uint32_t t = cyc();
@@ -150,6 +158,8 @@ static Kind xfer_loop(uint32_t i, uint32_t n)
   return kind;
 }
 
+// Prints the SEED: line after a SEED error: the seed that was sent and the
+// one the Au reported, both in hex.
 static void report_seed(uint32_t sent, uint32_t got)
 {
   Serial.print("SEED: sent ");
@@ -206,6 +216,9 @@ Kind xfer_prbs_read(uint32_t i, uint32_t n, bool quiet)
   return kind;
 }
 
+// Sends the PRBS of seed (n bytes, left in txbuf) and reads the Au's verdict
+// into st; the results are described in loop_test.h. Prints nothing, and a
+// failed write isn't aborted: that is up to the caller.
 WriteCheck prbs_write_checked(uint32_t seed, uint32_t n, au::AuStatus& st)
 {
   uint32_t t = cyc();
@@ -283,7 +296,8 @@ static const Kind kinds_prbs_read[] = { Kind::Read, Kind::Seed, Kind::Xfer, Kind
 static const Kind kinds_prbs_write[] = { Kind::Write, Kind::Seed, Kind::Status, Kind::Xfer, Kind::None };
 static const Kind* const mode_kinds[] = { kinds_loop, kinds_prbs_read, kinds_prbs_write, kinds_loop };
 
-// STEPS: line (see loop_run): averages per transfer, in ns
+// Prints the STEPS: line (see loop_run): the step times averaged over the
+// done transfers, in ns. Prints nothing if done is 0.
 static void print_steps(uint32_t done)
 {
   if (done == 0) {
@@ -310,7 +324,8 @@ static void print_steps(uint32_t done)
   Serial.println(line);
 }
 
-// TIME: and FIFO: lines (see loop_run)
+// Prints the TIME:, LEFTOVER: and FIFO: lines (see loop_run) from
+// ospi::stats(), each only if the access mode (u<n>) and the run have data.
 static void print_stats()
 {
   const ospi::Stats& s = ospi::stats();

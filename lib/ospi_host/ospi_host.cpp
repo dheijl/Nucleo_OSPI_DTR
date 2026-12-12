@@ -22,6 +22,8 @@ static Stats stat;
 // the dummy cycles of the last command (phase_ideal)
 static uint32_t cmd_dummy = 0;
 
+// Records where a transfer failed, for last_failure(): the step, done of len
+// bytes, SR now and the ms since t0 (HAL tick at the start of the step).
 static void note_fail(const char* step, uint32_t done, uint32_t len, uint32_t t0)
 {
   fail.ms = HAL_GetTick() - t0;
@@ -136,6 +138,8 @@ static constexpr uint32_t FIFO_THRESHOLD = 16;
 // while the MDMA works and counts each change into empty/full as one event,
 // so its event counts are closer to the real number of stalls.
 
+// Clears the FIFO stall counters, the data phase timing and the leftover
+// counters; min / max start at the extremes so the first value sets both.
 void reset_stats()
 {
   stat.fifo_empty_events = stat.fifo_empty_xfers = 0;
@@ -144,13 +148,51 @@ void reset_stats()
   stat.leftover_reads = stat.leftover_bytes = 0;
 }
 
+// The FIFO stall counters and data phase timing since the last
+// reset_stats(). A reference: it keeps changing with later transfers.
 const Stats& stats() { return stat; }
+
+// Where and how the last transfer failed; step is "" if it didn't.
+// A reference: the next command() clears the step.
 const Failure& last_failure() { return fail; }
+
+// Forgets the last failure: empties its step, which is what marks it as
+// valid. The other fields keep their old values.
 void clear_failure() { fail.step = ""; }
-void abort() { HAL_OSPI_Abort(&hospi); }
+
+// Aborts the current transaction (HAL_OSPI_Abort) after a failed transfer,
+// so the HAL accepts the next one.
+// False if it didn't stop: then only set_clk() can help.
+bool abort()
+{
+  if (hospi.State == HAL_OSPI_STATE_READY) {
+    return true; // nothing to abort (HAL_OSPI_Abort would return an error)
+  }
+  // After a timeout inside the HAL (Access::Hal, or command()) the state is
+  // ERROR, in which HAL_OSPI_Abort refuses to do anything. Pretend that a
+  // command is pending, so that it does stop the OCTOSPI.
+  if (hospi.State == HAL_OSPI_STATE_ERROR) {
+    hospi.State = HAL_OSPI_STATE_CMD_CFG;
+  }
+  if (HAL_OSPI_Abort(&hospi) != HAL_OK) {
+    return false;
+  }
+  // HAL_OSPI_Abort leaves the flags alone if the OCTOSPI wasn't busy any
+  // more; an old TCF would end the next transfer's wait too early
+  hospi.Instance->FCR = OCTOSPI_FCR_CTCF | OCTOSPI_FCR_CTEF;
+  return true;
+}
+
+// The HAL's error code of the last transfer (HAL_OSPI_ERROR_*; the values
+// are listed in ospi_host.h).
 uint32_t hal_error() { return HAL_OSPI_GetError(&hospi); }
+
+// The OCTOSPI's status register as it is now (BUSY, FLEVEL, FTF, TCF, TEF),
+// for diagnostics.
 uint32_t sr() { return hospi.Instance->SR; }
 
+// The OCTOSPI kernel clock in Hz: the PLL2R frequency that the HAL computes
+// from the actual PLL2 registers.
 uint32_t kernel_hz()
 {
   PLL2_ClocksTypeDef pll2;
@@ -158,6 +200,8 @@ uint32_t kernel_hz()
   return pll2.PLL2_R_Frequency;
 }
 
+// The prescaler in use, read back from DCR2 (the register holds it minus
+// one). CLK = kernel_hz() / prescaler().
 uint32_t prescaler()
 {
   return (OCTOSPI1->DCR2 & OCTOSPI_DCR2_PRESCALER) + 1;
@@ -203,6 +247,8 @@ static uint32_t phase_ideal(uint32_t n, bool write);
 static void phase_record(PhaseTime& t, uint32_t entry, uint32_t start, uint32_t end, uint32_t ideal);
 static void phase_post(PhaseTime& t, uint32_t end);
 
+// u1 data phase of a write (see transmit): the CPU fills the FIFO in
+// 16-byte chunks. False on a timeout or when no command was sent first.
 // u1 also records the TIME: data phase timing (PhaseTime), for data phases
 // of MDMA_MIN_LEN bytes and more, as u2/u3 do, so the three can be compared
 // (start just before the first DR write / the AR or IR write, end at TCF)
@@ -339,6 +385,9 @@ static void flush_leftover()
   o->FCR = OCTOSPI_FCR_CTCF;
 }
 
+// u1 data phase of a read (see receive): the CPU empties the FIFO in 16-byte
+// chunks, counts FIFO full events and records the timing as for writes.
+// False on a timeout or when no command was sent first.
 static bool ospi_receive_cpu(uint8_t* data)
 {
   if (hospi.State != HAL_OSPI_STATE_CMD_CFG) {
@@ -475,11 +524,15 @@ static void mdma_enable()
   MDMA_CH->CCR |= MDMA_CCR_EN;
 }
 
+// Sets up the MDMA channel for one block of len bytes from src to dst, paced
+// by the OCTOSPI's FIFO threshold request; to_dr: dst is DR (a write).
 // enable false: set up only, mdma_enable starts it.
 // clar: address of the next linked list item, 0 = none; req: bytes per
 // request (buffer transfer, TLEN + 1), 16 or 32; size: access size, 2 = 32
 // bits, 1 = 16 bits (a1 writes, see cfg.mdma_tail); len must be a multiple
 // of it
+// SUSPECT: req (cfg.mdma_rd_req on reads) isn't checked; with 0 the TLEN
+// field (req - 1) underflows and overwrites the other CTCR fields.
 static void mdma_start(uint32_t src, uint32_t dst, uint32_t len, bool to_dr, uint32_t clar = 0,
                        uint32_t req = FIFO_THRESHOLD, uint32_t size = 2, bool enable = true)
 {
@@ -548,15 +601,16 @@ static void mdma_stop()
 // Waits until the MDMA has moved its len bytes. Meanwhile counts FIFO
 // stalls from SR: on a write FLEVEL 0 after the MDMA started and before
 // its counter reaches 0, on a read FLEVEL 32; every change into that state is one event.
-// *stalled tells whether the FIFO was in it at the last poll. u3 (sample
-// false) doesn't read SR for that: only the MDMA's own registers.
+// *seen is set to true if there was one. u3 (sample false) doesn't read SR
+// for that: only the MDMA's own registers.
 // t_tc (reads): set to the DWT time when TCF is first seen (the last byte
 // is off the bus), *tc_seen then true; read from SR in u2 and u3 (in u3
 // only after the quiet wait).
-static bool mdma_wait(bool write, uint32_t len, uint32_t t0, bool* stalled, bool* seen, bool sample,
+static bool mdma_wait(bool write, uint32_t len, uint32_t t0, bool* seen, bool sample,
                       uint32_t* t_tc = nullptr, bool* tc_seen = nullptr)
 {
   OCTOSPI_TypeDef* o = hospi.Instance;
+  bool stalled = false; // the FIFO was empty (write) / full (read) at the last poll
   for (;;) {
     uint32_t isr = MDMA_CH->CISR;
     uint32_t moved = len - (MDMA_CH->CBNDTR & MDMA_CBNDTR_BNDT);
@@ -590,21 +644,24 @@ static bool mdma_wait(bool write, uint32_t len, uint32_t t0, bool* stalled, bool
     // the FIFO draining to 0 is the normal end, not a stall (CTCIF can come
     // later: with that case counted, 80 MHz showed 1 event in every write)
     bool now = write ? (level == 0 && moved > 0 && moved < len) : level >= 32;
-    if (now && !*stalled) {
+    if (now && !stalled) {
       (write ? stat.fifo_empty_events : stat.fifo_full_events)++;
       *seen = true;
     }
-    *stalled = now;
+    stalled = now;
   }
 }
 
-// Ideal data phase length in CPU cycles (see PhaseTime).
+// Ideal duration in CPU cycles of a data phase of n bytes: instruction,
+// dummy (reads) and data cycles at cfg.clk_mhz, no stalls (see PhaseTime).
 static uint32_t phase_ideal(uint32_t n, bool write)
 {
   uint32_t clk_cycles = 8 + (write ? 0 : cmd_dummy) + n * (cfg.sdr ? 8 : 4) / cfg.lines;
   return (uint32_t)((uint64_t)clk_cycles * SystemCoreClock / (cfg.clk_mhz * 1000000ULL));
 }
 
+// Adds one data phase to the timing in t: its excess over ideal (sum, min,
+// max) and the time spent before its start.
 // entry: DWT time when the data phase code was entered (PhaseTime::pre);
 // end: DWT time when TCF was seen (the bus is done)
 static void phase_record(PhaseTime& t, uint32_t entry, uint32_t start, uint32_t end, uint32_t ideal)
@@ -618,7 +675,8 @@ static void phase_record(PhaseTime& t, uint32_t entry, uint32_t start, uint32_t 
   t.ideal = ideal;
 }
 
-// PhaseTime::post: from end (TCF seen) to now, just before the return
+// Adds the time from end (TCF seen) to now to PhaseTime::post. Call it just
+// before the return, so all work after the data phase is included.
 static void phase_post(PhaseTime& t, uint32_t end)
 {
   t.post += DWT->CYCCNT - end;
@@ -627,6 +685,8 @@ static void phase_post(PhaseTime& t, uint32_t end)
 // u3: before polling anything, spin on the DWT cycle counter (inside the
 // core, no bus access) for 90 % of the ideal data phase, so the polling
 // can't get in the MDMA's way during that time.
+// SUSPECT: no timeout. If the application didn't enable the DWT cycle
+// counter, CYCCNT stands still and this never returns.
 static void mdma_quiet_wait(uint32_t start, uint32_t ideal)
 {
   if (cfg.access != Access::MdmaQuiet) {
@@ -637,6 +697,9 @@ static void mdma_quiet_wait(uint32_t start, uint32_t ideal)
   }
 }
 
+// u2/u3 data phase of a write: copies data to mdma_buf, lets the MDMA feed
+// the FIFO (n % 4 bytes as cfg.mdma_tail says) and waits for TCF.
+// False on a timeout, an MDMA error or when no command was sent first.
 static bool ospi_transmit_mdma(const uint8_t* data, uint32_t n)
 {
   if (hospi.State != HAL_OSPI_STATE_CMD_CFG) {
@@ -709,10 +772,10 @@ static bool ospi_transmit_mdma(const uint8_t* data, uint32_t n)
     mdma_enable();
   }
   mdma_quiet_wait(start, ideal);
-  bool stalled = false, seen = false;
+  bool seen = false;
   // the stall counter's "moved < len" also holds in the second step (its
   // BNDT is 1..3), so an empty FIFO before the last bytes still counts
-  bool ok = mdma_wait(true, m, t0, &stalled, &seen, cfg.access == Access::Mdma);
+  bool ok = mdma_wait(true, m, t0, &seen, cfg.access == Access::Mdma);
   stat.fifo_empty_xfers += seen;
   if (!ok) {
     mdma_stop();
@@ -735,6 +798,9 @@ static bool ospi_transmit_mdma(const uint8_t* data, uint32_t n)
   return true;
 }
 
+// u2/u3 data phase of a read: the MDMA moves n & ~3 bytes to mdma_buf, the
+// CPU reads the last 0..3 from DR and copies the buffer to data.
+// False on a timeout, an MDMA error or when no command was sent first.
 static bool ospi_receive_mdma(uint8_t* data, uint32_t n)
 {
   if (hospi.State != HAL_OSPI_STATE_CMD_CFG) {
@@ -758,13 +824,13 @@ static bool ospi_receive_mdma(uint8_t* data, uint32_t n)
   }
   uint32_t t0 = HAL_GetTick();
   mdma_quiet_wait(start, ideal);
-  bool stalled = false, seen = false;
+  bool seen = false;
   // end of the read = TCF (the last byte off the bus), not the MDMA being
   // done: so the timing shows CLK stalls only, not the MDMA emptying the
   // FIFO after the bus has finished
   uint32_t t_tc = 0;
   bool tc_seen = false;
-  bool ok = mdma_wait(false, m, t0, &stalled, &seen, cfg.access == Access::Mdma, &t_tc, &tc_seen);
+  bool ok = mdma_wait(false, m, t0, &seen, cfg.access == Access::Mdma, &t_tc, &tc_seen);
   stat.fifo_full_xfers += seen;
   while (ok && !(o->SR & OCTOSPI_SR_TCF)) {
     if (HAL_GetTick() - t0 > TIMEOUT_MS) {
@@ -862,12 +928,18 @@ Status set_clk(uint32_t mhz)
   clk.PLL2.PLL2FRACN = 0;
   const bool clk_ok = HAL_RCCEx_PeriphCLKConfig(&clk) == HAL_OK;
 
+  // SUSPECT: after a failed clock setup (clk_ok false) this still goes on:
+  // cfg.clk_mhz gets the rate that wasn't reached, and if ospi_init fails too
+  // its status is returned, which hides the clock error.
   cfg.clk_mhz = mhz;
   Status s = ospi_init();
   begun = true;
   return s == Status::Ok && !clk_ok ? Status::ClockConfig : s;
 }
 
+// Enables the clocks and sets up OCTOSPI1, the I/O manager (port 1) and the
+// delay block from cfg. Called by set_clk, with the kernel clock already set.
+// Returns which HAL step failed, or Ok.
 static Status ospi_init()
 {
   __HAL_RCC_OCTOSPIM_CLK_ENABLE();

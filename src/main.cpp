@@ -212,6 +212,9 @@ static void transaction();
 static bool wait_sdata();
 static bool poll_commands();
 
+// Arduino setup: serial port, LEDs, DRQ pin, DWT cycle counter, PRBS tables,
+// OCTOSPI pins and clock. Failures are printed (mostly with the red LED on),
+// but the firmware carries on.
 void setup()
 {
   Serial.begin(115200);
@@ -238,6 +241,8 @@ void setup()
   }
 }
 
+// Arduino main loop: waits for DRQ or a 't' command, then does one exchange.
+// All other serial commands are handled during the wait (poll_commands).
 void loop()
 {
   // wait for data ready from the Au, or a 't' command
@@ -285,6 +290,8 @@ static void transaction()
 // ospi::set_clk, printing what the firmware printed before ospi_host was a
 // library: the range error, a failed HAL_OSPI_Init / HAL_OSPIM_Config, then
 // (unless quiet, and not after a range error) the settings
+// SUSPECT: Status::ClockConfig (the kernel clock setup failed) prints no
+// message, only the return value false shows it.
 bool set_clk(uint32_t mhz, bool quiet)
 {
   ospi::Status s = ospi::set_clk(mhz);
@@ -304,13 +311,15 @@ bool set_clk(uint32_t mhz, bool quiet)
   return s == ospi::Status::Ok;
 }
 
-// "DTR", "SDR" or "SDR with sample shift" (s0, s1, s2)
+// The data mode as text: "DTR", "SDR" or "SDR with sample shift" (s0, s1,
+// s2), for the settings and the headers of the runs.
 const char* data_mode_name()
 {
   return !ospi::cfg.sdr ? "DTR" : ospi::cfg.sshift ? "SDR with sample shift" : "SDR";
 }
 
-// print the current CLK rate and bus settings
+// Prints the current settings, as for the '?' command: the CLK:, Bus:, CPU:
+// and Loop: lines, with a warning for DQS on fewer than 8 lines.
 void print_settings()
 {
   uint32_t kernel = ospi::kernel_hz();
@@ -333,8 +342,8 @@ void print_settings()
 }
 
 // The simple settings: <cmd><n> with n checked by valid (nullptr: any n),
-// stored by set; then the OCTOSPI is set up again (restart: the delay
-// block) or the settings are printed. err is printed if n isn't valid.
+// stored by set; then the OCTOSPI is set up again (restart: data mode and
+// delay block) or the settings are printed. err is printed if n isn't valid.
 struct Setting {
   char cmd;
   bool (*valid)(uint32_t);
@@ -375,7 +384,8 @@ static const Setting settings[] = {
     "mode must be 0 (loop), 1 (PRBS read), 2 (PRBS write) or 3 (loop, PRBS data)" },
 };
 
-// a simple setting (see settings); false if cmd isn't one
+// Handles a simple setting (see settings): checks v, stores it and applies
+// or prints the settings, or prints the error. False if cmd isn't one.
 static bool apply_setting(char cmd, uint32_t v)
 {
   for (const Setting& s : settings) {
@@ -388,7 +398,7 @@ static bool apply_setting(char cmd, uint32_t v)
     else {
       s.set(v);
       if (s.restart) {
-        set_clk(ospi::cfg.clk_mhz); // re-init with the new delay
+        set_clk(ospi::cfg.clk_mhz); // re-init with the new data mode / delay
       }
       else {
         print_settings();
@@ -401,6 +411,8 @@ static bool apply_setting(char cmd, uint32_t v)
 
 // check commands entered on serial port (see the top of this file);
 // returns true when a 't' command asks for a transaction now
+// SUSPECT: an unknown command is ignored without a message, and a missing
+// number counts as 0 (a bare "r" runs until stopped).
 static bool poll_commands()
 {
   static char line[32]; // hp<seed>:<i> needs up to 23
@@ -476,6 +488,9 @@ static bool poll_commands()
 
 // wait for the DRQ line from the AU, or a 't' command;
 // returns true if DRQ started the transaction
+// SUSPECT: commands are only read while DRQ is low. If DRQ stays high (e.g.
+// after failing transfers), loop() keeps doing transactions and no command
+// gets through.
 static bool wait_sdata()
 {
   Serial.println("Waiting for AU data ready");
@@ -494,6 +509,9 @@ static bool wait_sdata()
 
 // a character received: drain the input, return true (stops runs and
 // calibrations)
+// SUSPECT: with CRLF line ends the command runs at the CR, and the LF that
+// follows then stops an r or c command right away. platformio.ini sets
+// monitor_eol = LF for this; other terminals must send LF (or CR) only.
 bool stop_requested()
 {
   if (!Serial.available()) {
@@ -505,7 +523,8 @@ bool stop_requested()
   return true;
 }
 
-// <prefix><hex bytes>
+// Prints prefix, then the n bytes at p as hex without separators, and a
+// newline (the TX:, RX:, GOT:, WANT: and AGAIN: lines).
 void print_bytes(const char* prefix, const uint8_t* p, uint32_t n)
 {
   Serial.print(prefix);
@@ -515,6 +534,8 @@ void print_bytes(const char* prefix, const uint8_t* p, uint32_t n)
   Serial.println();
 }
 
+// Prints x as two upper case hex digits, without prefix or newline
+// (Serial.print alone drops the leading zero).
 void print_hex(uint8_t x)
 {
   if (x < 16) {
@@ -523,6 +544,8 @@ void print_hex(uint8_t x)
   Serial.print(x, HEX);
 }
 
+// Prints x as eight upper case hex digits, most significant byte first,
+// without prefix or newline.
 void print_hex32(uint32_t x)
 {
   for (int s = 24; s >= 0; s -= 8) {
