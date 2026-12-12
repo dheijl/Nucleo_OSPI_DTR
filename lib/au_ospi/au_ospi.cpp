@@ -64,16 +64,16 @@ void request_warmup()
 }
 
 // Does the pending throwaway read (loop or normal opcode), if any, and
-// clears the request. A failed read is aborted and not reported.
-// SUSPECT: the request is cleared even if the read failed, so the next real
-// read may be shifted. And cfg.warmup_bytes isn't checked: more than
-// WARMUP_MAX overflows warmup_buf.
+// clears the request. A failed read is aborted and not reported, but stays
+// pending, so the next warmup() tries again. At most WARMUP_MAX bytes.
 void warmup(bool loop)
 {
   if (need_warmup && cfg.warmup_bytes) {
-    if (!(ospi::command(read_op() + (loop ? LOOP : 0), cfg.dummy, cfg.warmup_bytes, dqs())
+    const uint32_t n = cfg.warmup_bytes < WARMUP_MAX ? cfg.warmup_bytes : WARMUP_MAX;
+    if (!(ospi::command(read_op() + (loop ? LOOP : 0), cfg.dummy, n, dqs())
           && ospi::receive(warmup_buf))) {
       ospi::abort();
+      return; // still pending
     }
   }
   need_warmup = false;

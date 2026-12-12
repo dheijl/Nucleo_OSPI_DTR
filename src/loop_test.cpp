@@ -109,8 +109,8 @@ void report_xfer(uint32_t i)
 
 // One loopback transfer (m0, m3): loop write, loop read, compare; on a
 // mismatch a second read tells READ / WRITE / READ2 apart (see loop_run).
-// SUSPECT: if that second read fails as a transfer, it is reported as READ2
-// (both reads wrong, differently), not as a failed transfer.
+// If that second read fails as a transfer, the kind is READ2 too, with a
+// NOTE: line after the ERR line.
 static Kind xfer_loop(uint32_t i, uint32_t n)
 {
   uint32_t t = cyc();
@@ -136,6 +136,8 @@ static Kind xfer_loop(uint32_t i, uint32_t n)
     return Kind::None;
   }
   bool ok2 = au::loop_read(rxbuf2, n);
+  const uint32_t err2 = ospi::hal_error(); // before abort or a later command changes them
+  const char* const step2 = ospi::last_failure().step;
   if (!ok2) {
     ospi::abort();
   }
@@ -150,6 +152,10 @@ static Kind xfer_loop(uint32_t i, uint32_t n)
     kind = Kind::Read2;
   }
   loop_report(i, kind, rxbuf, txbuf, n);
+  if (!ok2) {
+    Serial.println("NOTE: transfer " + String(i) + ": the second read failed as a transfer (HAL error 0x"
+                   + String(err2, HEX) + " in " + step2 + "), so READ2 says nothing about its data");
+  }
   if (run_cfg.dump) {
     print_bytes("GOT: ", rxbuf, n);
     print_bytes("WANT: ", txbuf, n);
@@ -359,7 +365,8 @@ static void print_stats()
 //                           stored it wrong, or a read error that repeats
 //                           exactly with the same data (common on hardware:
 //                           a hint, not proof)
-//                    READ2  both reads wrong, differently
+//                    READ2  both reads wrong, differently (or the second one
+//                           failed as a transfer: a NOTE: line says so)
 //     m1 PRBS read   READ, SEED (see xfer_prbs_read)
 //     m2 PRBS write  WRITE, SEED, STATUS (see xfer_prbs_write)
 //     all            XFER   the OCTOSPI transfer itself failed (HAL error)

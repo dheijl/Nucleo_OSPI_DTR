@@ -63,7 +63,7 @@ uint32_t write_pad();
 // that matters, once per setup. Pending after power-up.
 void request_warmup();
 // The throwaway read if one is pending: a loop read (loop true) or a normal
-// read.
+// read. If it fails it stays pending for the next call.
 void warmup(bool loop = true);
 
 // Normal read / write: the Au returns its transmit buffer (then 0xFF), and

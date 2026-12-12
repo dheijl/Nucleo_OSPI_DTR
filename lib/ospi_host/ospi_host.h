@@ -68,7 +68,7 @@ extern Config cfg;
 enum class Status {
   Ok,
   BadClock,    // outside MIN_CLK_MHZ..MAX_CLK_MHZ: nothing changed
-  ClockConfig, // HAL_RCCEx_PeriphCLKConfig failed
+  ClockConfig, // HAL_RCCEx_PeriphCLKConfig failed (whatever came after it)
   Init,        // HAL_OSPI_Init failed
   IoManager,   // HAL_OSPIM_Config failed
 };

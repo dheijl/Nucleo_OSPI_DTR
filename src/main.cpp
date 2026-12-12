@@ -288,10 +288,9 @@ static void transaction()
 }
 
 // ospi::set_clk, printing what the firmware printed before ospi_host was a
-// library: the range error, a failed HAL_OSPI_Init / HAL_OSPIM_Config, then
-// (unless quiet, and not after a range error) the settings
-// SUSPECT: Status::ClockConfig (the kernel clock setup failed) prints no
-// message, only the return value false shows it.
+// library: the range error, a failed clock setup / HAL_OSPI_Init /
+// HAL_OSPIM_Config, then (unless quiet, and not after a range error) the
+// settings
 bool set_clk(uint32_t mhz, bool quiet)
 {
   ospi::Status s = ospi::set_clk(mhz);
@@ -299,7 +298,10 @@ bool set_clk(uint32_t mhz, bool quiet)
     Serial.println("CLK must be " + String(ospi::MIN_CLK_MHZ) + ".." + String(ospi::MAX_CLK_MHZ) + " MHz");
     return false;
   }
-  if (s == ospi::Status::Init) {
+  if (s == ospi::Status::ClockConfig) {
+    Serial.println("OCTOSPI kernel clock setup (PLL2) failed");
+  }
+  else if (s == ospi::Status::Init) {
     Serial.println("HAL_OSPI_Init failed");
   }
   else if (s == ospi::Status::IoManager) {
@@ -488,20 +490,19 @@ static bool poll_commands()
 
 // wait for the DRQ line from the AU, or a 't' command;
 // returns true if DRQ started the transaction
-// SUSPECT: commands are only read while DRQ is low. If DRQ stays high (e.g.
-// after failing transfers), loop() keeps doing transactions and no command
-// gets through.
+// The commands are read at least once, also when DRQ is already high: else
+// none would get through while DRQ stays high (e.g. after failing transfers).
 static bool wait_sdata()
 {
   Serial.println("Waiting for AU data ready");
   digitalWrite(LED_YELLOW, HIGH);
   bool drq = true;
-  while (digitalRead(PIN_AU_DRQ) == LOW) {
+  do {
     if (poll_commands()) {
       drq = false;
       break;
     }
-  }
+  } while (digitalRead(PIN_AU_DRQ) == LOW);
   digitalWrite(LED_YELLOW, LOW);
   Serial.println(drq ? "AU data ready" : "Transaction without DRQ");
   return drq;

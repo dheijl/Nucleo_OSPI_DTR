@@ -168,8 +168,10 @@ void calibrate(uint32_t per_y, CalSource src)
     ospi::cfg.delay = (best_a + best_b) / 2;
     String note;
     if (best_b == 128) {
-      // SUSPECT: at k12 (the highest tap) this suggests k13, which k refuses
-      note = ", the run reaches y128: its real middle may be higher, try k" + String(ospi::cfg.delay_tap + 1);
+      note = ", the run reaches y128: its real middle may be higher";
+      if (ospi::cfg.delay_tap < 12) { // k12 is the highest
+        note += ", try k" + String(ospi::cfg.delay_tap + 1);
+      }
     }
     else if (best_a == 1) {
       note = ", the run starts at y1: its real middle may be lower";
@@ -200,17 +202,19 @@ static void print_taps(const au::AuStatus& st)
 
 // Handles i<n>[:<hex mask>] (data lines) and j<n> (clk: the CLK input); arg
 // is the text after the letter. Sets the tap, then prints the Au's taps.
-// SUSPECT: a mask of 0 or without hex digits ("i3:0", "i3:x") isn't refused
-// as the message says, but sets all lines.
+// A mask of 0 or without hex digits ("i3:0", "i3:x") is refused: 0 means all
+// lines to au::set_delay.
 void set_input_delay(const char* arg, bool clk)
 {
   char* end;
   uint32_t tap = strtoul(arg, &end, 10);
-  uint32_t mask = 0;
+  uint32_t mask = 0; // all lines
+  bool mask_ok = true;
   if (!clk && *end == ':') {
-    mask = strtoul(end + 1, nullptr, 16);
+    mask = strtoul(end + 1, nullptr, 16); // 0 if there are no hex digits
+    mask_ok = mask >= 1 && mask <= 0xFF;
   }
-  if (end == arg || tap > 31 || mask > 0xFF) {
+  if (end == arg || tap > 31 || !mask_ok) {
     Serial.println(clk ? "CLK delay must be 0..31 (j<tap>)" : "input delay must be 0..31, optional line mask 1..FF (i<tap>[:<hex>])");
     return;
   }
@@ -294,7 +298,8 @@ static uint8_t cal_write(uint32_t seed, uint32_t n)
 //   CALW: IO<k> clean s<a>..s<b> (<w> values), middle s<m>   per line in use
 //   CALW: set CLK tap <c>, data taps <d0> .. <d7> (-i j<c>,i<d>:<mask>,...)[, note]
 //   CALW: no clean s on IO<k>, taps set back  |  CALW: stopped, taps set back
-//   Au input delay taps ...
+//   CALW: note: setting the taps FAILED ...      only if a transfer failed
+//   Au input delay taps ...   (or: CALW: note: no two status reads agreed ...)
 //   CALW END
 void calibrate_write(uint32_t per_s, bool harvested)
 {
@@ -431,14 +436,12 @@ void calibrate_write(uint32_t per_s, bool harvested)
       note = ", a run reaches the end of the sweep: its real middle may lie beyond";
     }
   }
-  // SUSPECT: the results of set_delay below are ignored, so "set" or "taps set
-  // back" is printed even if one failed. Only the taps line after it (read
-  // back from the Au) shows the real state.
+  bool set_ok = true; // all taps are tried, also after a failure
   if (stopped || bad_k >= 0) {
     for (int k = 0; k < 8; k++) {
-      au::set_delay(old_taps[k], 1 << k);
+      set_ok = au::set_delay(old_taps[k], 1 << k) && set_ok;
     }
-    au::set_delay(old_clk, 0, true);
+    set_ok = au::set_delay(old_clk, 0, true) && set_ok;
     Serial.println(stopped ? String("CALW: stopped, taps set back") : "CALW: no clean s on IO" + String(bad_k) + ", taps set back");
   }
   else {
@@ -459,9 +462,9 @@ void calibrate_write(uint32_t per_s, bool harvested)
       }
       d[k] = v;
     }
-    au::set_delay(clk_tap, 0, true);
+    set_ok = au::set_delay(clk_tap, 0, true);
     for (int k = 0; k < 8; k++) {
-      au::set_delay(d[k], 1 << k);
+      set_ok = au::set_delay(d[k], 1 << k) && set_ok;
     }
     // the same as -i settings: j<c>, then one i<d>:<mask> per tap value
     String taps, opts = "j" + String(clk_tap);
@@ -482,8 +485,15 @@ void calibrate_write(uint32_t per_s, bool harvested)
     }
     Serial.println("CALW: set CLK tap " + String(clk_tap) + ", data taps" + taps + " (-i " + opts + ")" + note);
   }
+  // "note": loop_test.py prints those without taking them for the result
+  if (!set_ok) {
+    Serial.println("CALW: note: setting the taps FAILED (transfer error), see the taps the Au reports");
+  }
   if (au::read_status(st, true)) {
     print_taps(st);
+  }
+  else {
+    Serial.println("CALW: note: no two status reads agreed, the taps are not verified");
   }
   Serial.println("CALW END");
 }

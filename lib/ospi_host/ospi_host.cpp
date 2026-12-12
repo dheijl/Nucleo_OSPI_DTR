@@ -928,13 +928,13 @@ Status set_clk(uint32_t mhz)
   clk.PLL2.PLL2FRACN = 0;
   const bool clk_ok = HAL_RCCEx_PeriphCLKConfig(&clk) == HAL_OK;
 
-  // SUSPECT: after a failed clock setup (clk_ok false) this still goes on:
-  // cfg.clk_mhz gets the rate that wasn't reached, and if ospi_init fails too
-  // its status is returned, which hides the clock error.
+  // also after a failed clock setup, so that the OCTOSPI registers are set up
+  // and a later set_clk can try again; cfg.clk_mhz is the requested rate then.
+  // The clock error is the one returned: an ospi_init error may follow from it.
   cfg.clk_mhz = mhz;
   Status s = ospi_init();
   begun = true;
-  return s == Status::Ok && !clk_ok ? Status::ClockConfig : s;
+  return clk_ok ? s : Status::ClockConfig;
 }
 
 // Enables the clocks and sets up OCTOSPI1, the I/O manager (port 1) and the
