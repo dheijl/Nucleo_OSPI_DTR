@@ -7,9 +7,10 @@
 #include "ospi_host.h"
 #include "test_data.h"
 
-uint8_t txbuf[BUF_LEN];
-uint8_t rxbuf[BUF_LEN];
-uint8_t rxbuf2[BUF_LEN];
+// alignas(8): fast_zero uses 64-bit stores (STRD)
+alignas(8) uint8_t txbuf[BUF_LEN];
+alignas(8) uint8_t rxbuf[BUF_LEN];
+alignas(8) uint8_t rxbuf2[BUF_LEN];
 
 RunConfig run_cfg;
 const char *const mode_names[] = {"loop", "PRBS read", "PRBS write",

@@ -109,8 +109,19 @@ bool loop_write(const uint8_t* data, uint32_t n)
 __attribute__((optimize("no-tree-loop-distribute-patterns")))
 bool loop_read(uint8_t* data, uint32_t n)
 {
-  // zeroed word by word (newlib-nano's memset is a byte loop)
+  // zeroed 32 bytes per loop in 64-bit stores if data is 8-byte aligned (the
+  // test buffers are), else word by word (newlib-nano's memset is a byte
+  // loop; the 32-bit loop took ~5.6 us per 4 KB, 2026-12-13)
   uint32_t k = 0;
+  if (((uintptr_t)data & 7U) == 0) {
+    uint64_t* q = (uint64_t*)__builtin_assume_aligned(data, 8);
+    for (; k + 32 <= n; k += 32, q += 4) {
+      q[0] = 0;
+      q[1] = 0;
+      q[2] = 0;
+      q[3] = 0;
+    }
+  }
   const uint32_t z = 0;
   for (; k + 4 <= n; k += 4) {
     memcpy(data + k, &z, 4);

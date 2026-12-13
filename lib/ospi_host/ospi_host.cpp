@@ -53,9 +53,46 @@ alignas(32) static uint8_t mdma_buf[MDMA_BUF_LEN];
 // to one. no-tree-loop-distribute-patterns: else GCC may turn the loop
 // back into a memcpy call.
 #define NO_LIBCALL __attribute__((optimize("no-tree-loop-distribute-patterns")))
+// Both sides 8-byte aligned (mdma_buf always is, the test buffers are
+// alignas(8)): 32 bytes per loop in 64-bit accesses (LDRD/STRD or VLDR/VSTR
+// on the M7's 64-bit AXI bus), which fault when unaligned, hence the check.
+// a2 writes with 2 padding bytes (8 lines DTR: 4096 + 2 bytes) copy from
+// src = data + 18, 2 bytes past a word boundary (a byte head can't align
+// both sides, their offsets differ): shift-merge from aligned word loads,
+// each output word the high half of one word and the low half of the next.
+// The unaligned word loads of the word loop cost ~5 us per 4 KB more than
+// aligned ones (write pre 11.8 vs 6.9 us, 2026-12-13). The first and last
+// load read 2 bytes outside src[0..n), but inside an aligned word that holds
+// bytes of it: same memory, no fault. Other cases: the word loop.
+// (Unaligned word loads paired into 64-bit stores weren't worth it.)
 NO_LIBCALL static void copy_fast(uint8_t* dst, const uint8_t* src, uint32_t n)
 {
   uint32_t k = 0;
+  if ((((uintptr_t)dst | (uintptr_t)src) & 7U) == 0) {
+    uint64_t* d = (uint64_t*)__builtin_assume_aligned(dst, 8);
+    const uint64_t* s = (const uint64_t*)__builtin_assume_aligned(src, 8);
+    for (; k + 32 <= n; k += 32, d += 4, s += 4) {
+      const uint64_t a = s[0], b = s[1], c = s[2], e = s[3];
+      d[0] = a;
+      d[1] = b;
+      d[2] = c;
+      d[3] = e;
+    }
+  } else if (((uintptr_t)dst & 7U) == 0 && ((uintptr_t)src & 3U) == 2 && n >= 16) {
+    uint64_t* d = (uint64_t*)__builtin_assume_aligned(dst, 8);
+    const uint32_t* s = (const uint32_t*)__builtin_assume_aligned(src - 2, 4);
+    uint32_t w0 = s[0]; // little-endian: src[0], src[1] are its high half
+    for (; k + 16 <= n; k += 16, d += 2, s += 4) {
+      const uint32_t w1 = s[1], w2 = s[2], w3 = s[3], w4 = s[4];
+      const uint32_t o0 = (w0 >> 16) | (w1 << 16);
+      const uint32_t o1 = (w1 >> 16) | (w2 << 16);
+      const uint32_t o2 = (w2 >> 16) | (w3 << 16);
+      const uint32_t o3 = (w3 >> 16) | (w4 << 16);
+      d[0] = o0 | (uint64_t)o1 << 32;
+      d[1] = o2 | (uint64_t)o3 << 32;
+      w0 = w4;
+    }
+  }
   for (; k + 16 <= n; k += 16) {
     uint32_t a, b, c, d;
     memcpy(&a, src + k, 4);

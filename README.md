@@ -1145,6 +1145,60 @@ built and checked in `au::prbs_init`), instead of 4 dependent byte steps.
   2.6, write pre 1.4, the two data phases 4.1, read post 1.0, the rest
   waiting for TC / MDMA).
 
+**64-bit accesses (2026-12-13).** Same measurement (4096 bytes, 80 MHz
+`f80,s0,l8,q1,k1,y60,u3,b2,x32,a2,j11,i1:9,i0:2,i12:4,i16:50,i4:a0`,
+100,000 each, all 0 bad; `steps80_64bit.txt` in the Au directory has the
+first read / write pair):
+
+1. `fast_zero` (`src/fastmem.h`) and the zeroing in `au::loop_read`: 32
+   bytes per loop in 64-bit stores (GCC emits `VSTR`/`STRD`). Needs 8-byte
+   alignment (an unaligned `STRD` faults even on normal memory), so
+   `txbuf` / `rxbuf` / `rxbuf2` are `alignas(8)`; `loop_read` keeps the
+   word loop for other pointers.
+2. `copy_fast` (`ospi_host`), both sides 8-byte aligned: 32 bytes per loop
+   in 64-bit loads / stores. Reads (`mdma_buf` -> `rxbuf`) take it.
+3. `copy_fast`, `a2` writes: on 8 lines DTR every write has 2 padding
+   bytes (4096 -> 4098), so `a2` always applies and the copy starts at
+   `txbuf + 18`, 2 bytes past a word boundary. No byte head can align both
+   sides (n - h must be a multiple of 4, so h = 2 mod 4). Shift-merge
+   instead: aligned word loads, each output word `(w[i] >> 16) | (w[i+1]
+   << 16)`; checked on the PC against `memcpy` (source offsets 0..7,
+   lengths 0..4100). Offsets 1 / 3 (1 padding byte) keep the word loop.
+
+| us per 4 KB transfer, `u3` | before (`steps80_tab`) | 1+2 | + 3 |
+| -------------------------- | ---------------------: | ---: | -------: |
+| PRBS read (`m1`) total     |                   75.3 | 72.2 | **72.2** |
+| - clear                    |                    4.7 |  1.7 |      1.7 |
+| - post                     |                    8.3 |  7.8 |      7.8 |
+| PRBS write (`m2`) total    |                   75.2 | 72.9 | **69.3** |
+| - pre                      |                   13.2 | 11.8 |      8.2 |
+| loopback (`m0`) total      |                      - | 95.7 | **91.8** |
+| - command etc.             |                      - |  7.8 |      3.8 |
+
+- The unaligned word loads were the cost on writes, not the 32-bit width:
+  4094-byte writes (4096 with the padding, no `a2` head, both sides
+  aligned) had pre 6.9 us against 11.8 us for 4096 with the word loop.
+  Unaligned loads paired into 64-bit stores gained nothing (GCC emits one
+  `STRD` + 2 `STR` per 16 bytes, the loads stay unaligned), so that path
+  was dropped.
+- Read post gained only 0.5 us: after the cache invalidate every line of
+  `mdma_buf` misses, so the copy out waits for the AXI SRAM, not for
+  instructions.
+- `m0` command etc. holds `loop_read`'s zeroing: 7.8 -> 3.8 us (the 1+2
+  column already has 2 and 3). Its check (`fast_equal`, 16 bytes per
+  loop in word loads) is 6.4 us per 4 KB, fill (`loop_data`) 11.3 us.
+- Changes under ~1 us between builds are code / buffer layout: with 1+2
+  the PRBS write fill went 31.7 -> 30.7 us and the read check 33.5 -> 34.0
+  us, though that code didn't change.
+- Also 0 bad with 1+2: `quicktest_u3.sh` (256-byte loop transfers,
+  87,500 / 89,200 / 92,600 transfers/s at 75 / 80 / 90 MHz) and PRBS
+  reads / writes of 4094, 4090, 34, 30 and 2 bytes, 100,000 each (the
+  tail loops; those writes have no `a2` head). With 3, PRBS writes of
+  4092, 100 and 36 bytes, 100,000 each, 0 bad: the shift-merge with a 12 /
+  4 / 4-byte tail (at 4096 its copy is 4080 bytes, no tail; 20 bytes is
+  below the 32-byte MDMA minimum, `u1`). 4092 had pre 9.0 us against 8.2
+  at 4096, unexplained (the tail is only 3 word loads).
+
 ## Long runs at 80 MHz (2026-12-07)
 
 With `u1` and the Au's write calibration, the 80 MHz setting is
