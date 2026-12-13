@@ -3,7 +3,7 @@
 #include <Arduino.h>
 
 // the loopback data of transfer i (m0) for seed
-void loop_data(uint32_t seed, uint32_t i, uint8_t* p, uint32_t n);
+void loop_data(uint32_t seed, uint32_t i, uint8_t *p, uint32_t n);
 // the PRBS seed of transfer i (m1, m2, m3) for seed
 uint32_t xfer_seed_of(uint32_t seed, uint32_t i);
 
@@ -18,19 +18,19 @@ constexpr uint32_t HARV_MAX = 512;
 struct Harvested {
   uint32_t seed;
   uint32_t i;
-  bool prbs;       // PRBS data of the transfer (m1, m2, m3), else loopback data (m0)
+  bool prbs; // PRBS data of the transfer (m1, m2, m3), else loopback data (m0)
 };
 extern Harvested harv[HARV_MAX];
 extern uint32_t harv_count;
-void harvest_fill(uint32_t k, uint8_t* p, uint32_t n);
-void harvest_cmd(const char* a);
+void harvest_fill(uint32_t k, uint8_t *p, uint32_t n);
+void harvest_cmd(const char *a);
 
 // crafted read-calibration patterns (cp<n>) and the real context (g...)
 constexpr uint32_t PAT_VARIANTS = 12;
 constexpr uint32_t PAT_LEN = 256;
 constexpr uint32_t CTX_VARIANTS = 4;
 struct ContextConfig {
-  bool on = false;        // g...: cp<n> reads real context instead of the 12 buffers
+  bool on = false;        // g...: cp<n> reads real context, not the 12 buffers
   uint32_t before = 0;    //   real bytes before byte 171
   uint32_t after = 0;     //   and after it
   bool ko = false;        //   one context byte inverted:
@@ -39,6 +39,6 @@ struct ContextConfig {
 };
 extern ContextConfig ctx_cfg;
 // buffer k of cp<n> (PAT_LEN bytes); seed: that of the pseudo-random background
-void pattern_fill(uint32_t k, uint8_t* p, uint32_t seed);
+void pattern_fill(uint32_t k, uint8_t *p, uint32_t seed);
 String context_desc();
-void context_cmd(const char* a); // g...: set ctx_cfg, print it
+void context_cmd(const char *a); // g...: set ctx_cfg, print it

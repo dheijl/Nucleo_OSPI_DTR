@@ -2,4 +2,6 @@
 CompileFlags:
   # clang reports itself as GCC 4.2 and the CMSIS-DSP/STM32 headers refuse that;
   # report the version of PlatformIO's toolchain instead
-  Add: [-fgnuc-version=7.2.1]
+  # -Wno-unknown-attributes: clang doesn't implement GCC's optimize("...")
+  # attribute (src/fastmem.h); GCC builds the firmware and does apply it
+  Add: [-fgnuc-version=7.2.1, -Wno-unknown-attributes]

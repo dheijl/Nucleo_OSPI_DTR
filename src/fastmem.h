@@ -10,9 +10,8 @@
 
 // Sets p[0..n) to 0: 4 bytes per loop, the last 0..3 bytes singly.
 // Replaces memset for the receive buffers.
-__attribute__((noinline, optimize("no-tree-loop-distribute-patterns")))
-static void fast_zero(uint8_t* p, uint32_t n)
-{
+[[gnu::noinline, gnu::optimize("no-tree-loop-distribute-patterns")]]
+static void fast_zero(uint8_t *p, uint32_t n) {
   uint32_t k = 0;
   const uint32_t z = 0;
   for (; k + 4 <= n; k += 4) {
@@ -25,9 +24,8 @@ static void fast_zero(uint8_t* p, uint32_t n)
 
 // True if a[0..n) == b[0..n), 16 bytes per loop. Always compares everything
 // (no early exit), so the time doesn't depend on the data.
-__attribute__((noinline, optimize("no-tree-loop-distribute-patterns")))
-static bool fast_equal(const uint8_t* a, const uint8_t* b, uint32_t n)
-{
+[[gnu::noinline, gnu::optimize("no-tree-loop-distribute-patterns")]]
+static bool fast_equal(const uint8_t *a, const uint8_t *b, uint32_t n) {
   uint32_t k = 0;
   uint32_t diff = 0;
   for (; k + 16 <= n; k += 16) {

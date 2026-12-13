@@ -1,0 +1,4 @@
+# Used by clangd (Zed format on save). LLVM style matches the existing code.
+BasedOnStyle: LLVM
+# keep [[gnu::...]] attributes on their own line above the function
+BreakAfterAttributes: Always

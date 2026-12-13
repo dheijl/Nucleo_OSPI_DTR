@@ -7,6 +7,6 @@
       }
     }
   },
-  // the repo has no .clang-format: don't let clangd restyle files on save
-  "format_on_save": "off"
+  // clangd formats with the repo's .clang-format (LLVM style)
+  "format_on_save": "on"
 }
