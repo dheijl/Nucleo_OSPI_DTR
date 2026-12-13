@@ -29,7 +29,7 @@
 // to the caller (except warmup, read_status and set_delay, which abort
 // themselves).
 #pragma once
-#include "ospi_host.h"
+#include <stdint.h>
 
 namespace au {
 

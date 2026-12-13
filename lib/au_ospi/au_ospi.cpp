@@ -1,6 +1,7 @@
 // The Au's OCTOSPI protocol (au_ospi.h).
 
 #include "au_ospi.h"
+#include "ospi_host.h"
 #include <string.h>
 
 namespace au {
