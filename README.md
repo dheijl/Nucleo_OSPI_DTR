@@ -1185,8 +1185,13 @@ first read / write pair):
   `mdma_buf` misses, so the copy out waits for the AXI SRAM, not for
   instructions.
 - `m0` command etc. holds `loop_read`'s zeroing: 7.8 -> 3.8 us (the 1+2
-  column already has 2 and 3). Its check (`fast_equal`, 16 bytes per
-  loop in word loads) is 6.4 us per 4 KB, fill (`loop_data`) 11.3 us.
+  column already has 2 and 3). Fill (`loop_data`) is 11.3 us.
+- `fast_equal` (`m0` check), both sides 8-byte aligned: 32 bytes per loop
+  in 8 `LDRD`s, 6.4 -> 4.8 us per 4 KB, `m0` total 91.8 -> 90.2 us
+  (11,052 transfers/s). The `LDRD`s are inline asm (`FASTMEM_LDRD`): from
+  plain 64-bit loads GCC kept one `LDRD` and split the rest into `LDR`s,
+  as the XORs are 32-bit. Mismatches still caught: `y1` (far outside the
+  read window) gave 101 bad of 101, wrong bytes anywhere in 0..4095.
 - Changes under ~1 us between builds are code / buffer layout: with 1+2
   the PRBS write fill went 31.7 -> 30.7 us and the read check 33.5 -> 34.0
   us, though that code didn't change.
