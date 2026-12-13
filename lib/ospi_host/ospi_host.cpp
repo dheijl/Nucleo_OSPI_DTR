@@ -56,15 +56,38 @@ alignas(32) static uint8_t mdma_buf[MDMA_BUF_LEN];
 // Both sides 8-byte aligned (mdma_buf always is, the test buffers are
 // alignas(8)): 32 bytes per loop in 64-bit accesses (LDRD/STRD or VLDR/VSTR
 // on the M7's 64-bit AXI bus), which fault when unaligned, hence the check.
-// a2 writes with 2 padding bytes (8 lines DTR: 4096 + 2 bytes) copy from
-// src = data + 18, 2 bytes past a word boundary (a byte head can't align
-// both sides, their offsets differ): shift-merge from aligned word loads,
-// each output word the high half of one word and the low half of the next.
-// The unaligned word loads of the word loop cost ~5 us per 4 KB more than
-// aligned ones (write pre 11.8 vs 6.9 us, 2026-12-13). The first and last
-// load read 2 bytes outside src[0..n), but inside an aligned word that holds
+// a2 writes copy from src = data + n % 4 + 16, OFF = 1..3 bytes past a word
+// boundary (8 lines DTR, 2 padding bytes: OFF 2; SDR, 1 padding byte: OFF 1
+// or 3), into the aligned mdma_buf. A byte head can't align both sides (their
+// offsets differ), so shift-merge from aligned word loads: each output word
+// the top 4 - OFF bytes of one word and the low OFF bytes of the next. The
+// unaligned word loads of the word loop cost ~5 us per 4 KB more than aligned
+// ones (write pre 11.8 vs 6.9 us, 2026-12-13). The first and last load read
+// up to 3 bytes outside src[0..n), but inside an aligned word that holds
 // bytes of it: same memory, no fault. Other cases: the word loop.
 // (Unaligned word loads paired into 64-bit stores weren't worth it.)
+// Copies 16 bytes per loop while k + 16 <= n, returns the new k.
+template <uint32_t OFF>
+NO_LIBCALL static inline uint32_t copy_merge(uint8_t* dst, const uint8_t* src, uint32_t n)
+{
+  constexpr uint32_t R = 8 * OFF, L = 32 - R; // little-endian
+  uint64_t* d = (uint64_t*)__builtin_assume_aligned(dst, 8);
+  const uint32_t* s = (const uint32_t*)__builtin_assume_aligned(src - OFF, 4);
+  uint32_t k = 0;
+  uint32_t w0 = s[0];
+  for (; k + 16 <= n; k += 16, d += 2, s += 4) {
+    const uint32_t w1 = s[1], w2 = s[2], w3 = s[3], w4 = s[4];
+    const uint32_t o0 = (w0 >> R) | (w1 << L);
+    const uint32_t o1 = (w1 >> R) | (w2 << L);
+    const uint32_t o2 = (w2 >> R) | (w3 << L);
+    const uint32_t o3 = (w3 >> R) | (w4 << L);
+    d[0] = o0 | (uint64_t)o1 << 32;
+    d[1] = o2 | (uint64_t)o3 << 32;
+    w0 = w4;
+  }
+  return k;
+}
+
 NO_LIBCALL static void copy_fast(uint8_t* dst, const uint8_t* src, uint32_t n)
 {
   uint32_t k = 0;
@@ -78,19 +101,19 @@ NO_LIBCALL static void copy_fast(uint8_t* dst, const uint8_t* src, uint32_t n)
       d[2] = c;
       d[3] = e;
     }
-  } else if (((uintptr_t)dst & 7U) == 0 && ((uintptr_t)src & 3U) == 2 && n >= 16) {
-    uint64_t* d = (uint64_t*)__builtin_assume_aligned(dst, 8);
-    const uint32_t* s = (const uint32_t*)__builtin_assume_aligned(src - 2, 4);
-    uint32_t w0 = s[0]; // little-endian: src[0], src[1] are its high half
-    for (; k + 16 <= n; k += 16, d += 2, s += 4) {
-      const uint32_t w1 = s[1], w2 = s[2], w3 = s[3], w4 = s[4];
-      const uint32_t o0 = (w0 >> 16) | (w1 << 16);
-      const uint32_t o1 = (w1 >> 16) | (w2 << 16);
-      const uint32_t o2 = (w2 >> 16) | (w3 << 16);
-      const uint32_t o3 = (w3 >> 16) | (w4 << 16);
-      d[0] = o0 | (uint64_t)o1 << 32;
-      d[1] = o2 | (uint64_t)o3 << 32;
-      w0 = w4;
+  } else if (((uintptr_t)dst & 7U) == 0 && n >= 16) {
+    switch ((uintptr_t)src & 3U) {
+    case 1:
+      k = copy_merge<1>(dst, src, n);
+      break;
+    case 2:
+      k = copy_merge<2>(dst, src, n);
+      break;
+    case 3:
+      k = copy_merge<3>(dst, src, n);
+      break;
+    default: // 4 past an 8-byte boundary: word-aligned, the word loop
+      break;
     }
   }
   for (; k + 16 <= n; k += 16) {

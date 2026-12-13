@@ -1163,7 +1163,8 @@ first read / write pair):
    sides (n - h must be a multiple of 4, so h = 2 mod 4). Shift-merge
    instead: aligned word loads, each output word `(w[i] >> 16) | (w[i+1]
    << 16)`; checked on the PC against `memcpy` (source offsets 0..7,
-   lengths 0..4100). Offsets 1 / 3 (1 padding byte) keep the word loop.
+   lengths 0..4100). SDR (1 padding byte: offsets 1 / 3) first kept the
+   word loop, see "At 90 MHz DTR and 140 MHz SDR" below.
 
 | us per 4 KB transfer, `u3` | before (`steps80_tab`) | 1+2 | + 3 |
 | -------------------------- | ---------------------: | ---: | -------: |
@@ -1203,6 +1204,39 @@ first read / write pair):
   4 / 4-byte tail (at 4096 its copy is 4080 bytes, no tail; 20 bytes is
   below the 32-byte MDMA minimum, `u1`). 4092 had pre 9.0 us against 8.2
   at 4096, unexplained (the tail is only 3 word loads).
+
+**At 90 MHz DTR and 140 MHz SDR (`test_everything.sh`, 2026-12-13).** All
+14 steps pass with 1..3 and `fast_equal`; against the 2026-12-12 run (us
+per transfer, `u3`):
+
+| step                 | DTR 90 before | DTR 90 now | SDR 140 before | SDR 140 now |
+| -------------------- | ------------: | ---------: | -------------: | ----------: |
+| loopback 4096 B      |          94.0 |   **84.3** |          106.8 |    **99.6** |
+| - write pre          |          13.2 |        9.3 |           13.2 |        11.8 |
+| - read post          |           8.2 |        7.7 |            8.3 |         7.8 |
+| - check              |           6.1 |        4.8 |            6.1 |         4.8 |
+| - command etc.       |           7.8 |        3.8 |            7.8 |         3.9 |
+| loopback 256 B       |         10.82 |      10.29 |          11.53 |       11.16 |
+| PRBS read 256 B      |          7.90 |       7.61 |           8.03 |        7.75 |
+| PRBS write 256 B     |          9.47 |       9.35 |           9.57 |        9.58 |
+
+- DTR 90 MHz 4 KB loopback: ~10,600 -> 11,781 transfers/s (+11 %). The
+  256-byte PRBS steps hardly move: there the PRBS loops (untouched) and
+  the status read dominate.
+- SDR writes missed the shift-merge: 1 padding byte, so a 4096-byte write
+  is a 4097-byte phase, h = 17, the copy starts 1 byte past a word
+  boundary and took the word loop (write pre 11.8 us against 9.3 for
+  DTR). Hence `copy_merge<OFF>` for offsets 1, 2 and 3 (shifts 8 / 24,
+  16 / 16, 24 / 8; checked on the PC against `memcpy` as before, also
+  with AddressSanitizer / UBSan). On the board, SDR 140 MHz, 0 bad: 4 KB
+  loopback write pre 11.8 -> 9.6 us, total 99.6 -> 97.4 us (10,208
+  transfers/s); PRBS writes of 4096 / 4094 bytes (offset 1 / 3) pre 8.4 /
+  8.5 us, like offset 2 on DTR (8.2); 100 and 38 bytes (with a tail) 0
+  bad, 100,000 each.
+- Calibration windows unchanged (the changes move data in RAM, not bus
+  timing): DTR 90 read `y42..y71` -> `y43..y71`, writes `s-13..s1` ->
+  `s-14..s0` (same widths); SDR 140 read `y81..y126` -> `y77..y128`,
+  writes `s0..s26` both times. Serial round trip 300 / 300 OK on both.
 
 ## Long runs at 80 MHz (2026-12-07)
 
