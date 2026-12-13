@@ -1,0 +1,5 @@
+# clangd (used by Zed) reads compile_commands.json: create it with `pio run -t compiledb`.
+CompileFlags:
+  # clang reports itself as GCC 4.2 and the CMSIS-DSP/STM32 headers refuse that;
+  # report the version of PlatformIO's toolchain instead
+  Add: [-fgnuc-version=7.2.1]
