@@ -329,7 +329,7 @@ void print_settings() {
   uint32_t div = ospi::prescaler();
   Serial.println("CLK: requested " + String(ospi::cfg.clk_mhz) +
                  " MHz, kernel clock " + String(kernel / 1e6, 3) + " MHz / " +
-                 String(div) + " = " + String(kernel / div / 1e6, 3) + " MHz");
+                 String(div) + " = " + String(double(kernel) / div / 1e6, 3) + " MHz");
   String dly = "bypassed";
   if (ospi::cfg.delay) {
     dly = "y" + String(ospi::cfg.delay) + " k" + String(ospi::cfg.delay_tap) +
