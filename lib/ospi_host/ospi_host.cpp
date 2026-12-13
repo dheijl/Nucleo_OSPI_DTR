@@ -9,6 +9,7 @@
 // reset and print stats() (the FIFO: and TIME: lines).
 
 #include "ospi_host.h"
+#include "stm32h7xx_hal.h"
 #include "stm32h7xx_ll_delayblock.h"
 #include <string.h>
 

@@ -14,8 +14,9 @@
 // Access::Mdma / MdmaQuiet; DWT cycle counter for PhaseTime (the application
 // enables it).
 #pragma once
-#include "stm32h7xx_hal.h"
+#include "stm32h7xx.h" // IWYU pragma: keep (GPIO_TypeDef, via stm32h723xx.h)
 #include <stddef.h>
+#include <stdint.h>
 
 namespace ospi {
 
