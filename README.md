@@ -160,6 +160,13 @@ IO2 alternative without that question.
 Any GPIO would do. PE14 keeps DRQ on CN10. Avoid PE13 (D3): EXTI line 13 is
 shared with the user button on PC13, in case DRQ becomes an interrupt.
 
+DRQ is a leftover of the original serial demo from the earlier Au projects
+(Teensy SPI, Nucleo_SPI, Nucleo_OSPI). Only the default wait loop uses it
+(`wait_sdata()`: DRQ or a `t` command, then one read/write exchange), as
+driven by the Au side's `serial_test.py`. The loop tests, PRBS transfers,
+calibrations and burn-in are started by the firmware itself and don't
+involve DRQ; the Au never raises it for them.
+
 ### Pins to avoid
 
 | Pin(s)                       | Port 1 function     | Why not                                                         |
